@@ -354,6 +354,7 @@ export default function BankSoal() {
   const { user, loading: authLoading, logout, authFetch } = useAuth('guru');
   const { dialogState, confirm: showConfirm, handleConfirm, handleClose } = useConfirmDialog();
   const [soalList, setSoalList] = useState([]);
+  const [mapelOptions, setMapelOptions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingSoal, setEditingSoal] = useState(null);
@@ -422,7 +423,14 @@ export default function BankSoal() {
       if (filterTipe) url += `tipe=${encodeURIComponent(filterTipe)}`;
       const res = await authFetch(url);
       const data = await res.json();
-      setSoalList(data.soal || []);
+      const list = data.soal || [];
+      setSoalList(list);
+      const fetchedMapels = [...new Set(list.map(s => s.mata_pelajaran).filter(Boolean))];
+      if (!filterMapel && !filterTipe) {
+        setMapelOptions(fetchedMapels.sort((a, b) => a.localeCompare(b)));
+      } else if (fetchedMapels.length > 0) {
+        setMapelOptions(prev => [...new Set([...prev, ...fetchedMapels])].sort((a, b) => a.localeCompare(b)));
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -883,7 +891,7 @@ export default function BankSoal() {
     }
   };
 
-  const getMapelList = () => [...new Set(soalList.map(s => s.mata_pelajaran).filter(Boolean))];
+  const getMapelList = () => mapelOptions;
 
   if (authLoading) {
     return <div className="loading-page"><div className="spinner" /><p>Memuat...</p></div>;
