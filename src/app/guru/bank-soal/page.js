@@ -1141,16 +1141,46 @@ export default function BankSoal() {
 
             {mapelOptions.length > 0 && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {filterMapel && (mapelCounts[filterMapel] || 0) > 0 && (
+                {filterMapel ? (
+                  (mapelCounts[filterMapel] || 0) > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={deletingMapel}
+                      onClick={() => handleDeleteByMapel(filterMapel)}
+                      style={{
+                        background: '#fef2f2',
+                        color: '#b91c1c',
+                        border: '1px solid #fecaca',
+                        fontWeight: 600,
+                        fontSize: 12,
+                        padding: '6px 12px',
+                        borderRadius: 8,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <polyline points="3 6 5 6 21 6" />
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      </svg>
+                      <span>Hapus Semua &quot;{filterMapel}&quot; ({mapelCounts[filterMapel]})</span>
+                    </button>
+                  )
+                ) : (
                   <button
                     type="button"
                     className="btn btn-sm"
                     disabled={deletingMapel}
-                    onClick={() => handleDeleteByMapel(filterMapel)}
+                    onClick={() => {
+                      setDeleteTargetMapel(mapelOptions[0] || '');
+                      setShowDeleteMapelModal(true);
+                    }}
                     style={{
-                      background: '#fef2f2',
-                      color: '#b91c1c',
-                      border: '1px solid #fecaca',
+                      background: '#ffffff',
+                      color: '#dc2626',
+                      border: '1px solid #fca5a5',
                       fontWeight: 600,
                       fontSize: 12,
                       padding: '6px 12px',
@@ -1164,36 +1194,9 @@ export default function BankSoal() {
                       <polyline points="3 6 5 6 21 6" />
                       <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                     </svg>
-                    <span>Hapus Semua &quot;{filterMapel}&quot; ({mapelCounts[filterMapel]})</span>
+                    <span>Hapus per Mapel</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={deletingMapel}
-                  onClick={() => {
-                    setDeleteTargetMapel(filterMapel || mapelOptions[0] || '');
-                    setShowDeleteMapelModal(true);
-                  }}
-                  style={{
-                    background: '#ffffff',
-                    color: '#dc2626',
-                    border: '1px solid #fca5a5',
-                    fontWeight: 600,
-                    fontSize: 12,
-                    padding: '6px 12px',
-                    borderRadius: 8,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <polyline points="3 6 5 6 21 6" />
-                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                  </svg>
-                  <span>Hapus per Mapel</span>
-                </button>
               </div>
             )}
           </div>
