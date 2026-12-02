@@ -608,7 +608,7 @@ class D1Client {
           return { results, meta: {} };
         }
         // Superadmin query (all questions across all teachers with teacher name)
-        const enriched = fallbackStore.soal.map(s => {
+        let superResults = fallbackStore.soal.map(s => {
           const g = fallbackStore.users.find(u => u.id === s.guru_id);
           return {
             ...s,
@@ -616,7 +616,10 @@ class D1Client {
             username_guru: g ? g.username : 'guru',
           };
         });
-        return { results: enriched, meta: {} };
+        if (upper.includes('MATA_PELAJARAN = ?') && params[0]) {
+          superResults = superResults.filter(q => q.mata_pelajaran === params[0]);
+        }
+        return { results: superResults, meta: {} };
       }
 
       // 1.4 FROM UJIAN
@@ -1179,6 +1182,20 @@ class D1Client {
       }
 
       if (upper.includes('FROM SOAL')) {
+        if (upper.includes('MATA_PELAJARAN =')) {
+          const mapelParam = params[0];
+          const guruParam = upper.includes('GURU_ID =') ? params[1] : null;
+          const before = fallbackStore.soal.length;
+          fallbackStore.soal = fallbackStore.soal.filter(s => {
+            if (s.mata_pelajaran !== mapelParam) return true;
+            if (guruParam && s.guru_id !== guruParam) return true;
+            return false;
+          });
+          const removed = before - fallbackStore.soal.length;
+          if (removed > 0) savePersistedStore(fallbackStore);
+          return { results: [], meta: { changes: removed } };
+        }
+
         const idx = fallbackStore.soal.findIndex(s => s.id === params[0]);
         if (idx !== -1) {
           fallbackStore.soal.splice(idx, 1);

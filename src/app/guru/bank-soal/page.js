@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import Navbar from '@/components/Navbar';
 import { useAuth } from '@/hooks/useAuth';
 import * as XLSX from 'xlsx-js-style';
@@ -353,13 +353,19 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer, targetSheetName = '')
 export default function BankSoal() {
   const { user, loading: authLoading, logout, authFetch } = useAuth('guru');
   const { dialogState, confirm: showConfirm, handleConfirm, handleClose } = useConfirmDialog();
-  const [soalList, setSoalList] = useState([]);
-  const [mapelOptions, setMapelOptions] = useState([]);
+  const [allSoal, setAllSoal] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingSoal, setEditingSoal] = useState(null);
   const [filterMapel, setFilterMapel] = useState('');
   const [filterTipe, setFilterTipe] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const ITEMS_PER_PAGE = 20;
+  const [switchPopup, setSwitchPopup] = useState(null);
+  const switchPopupTimerRef = useRef(null);
+  const [showDeleteMapelModal, setShowDeleteMapelModal] = useState(false);
+  const [deleteTargetMapel, setDeleteTargetMapel] = useState('');
+  const [deletingMapel, setDeletingMapel] = useState(false);
   const [alert, setAlert] = useState(null);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
   const [upgradeMsg, setUpgradeMsg] = useState('');
@@ -416,26 +422,96 @@ export default function BankSoal() {
     loadSoal();
   }, [user]);
 
+  useEffect(() => {
+    return () => {
+      if (switchPopupTimerRef.current) {
+        clearTimeout(switchPopupTimerRef.current);
+      }
+    };
+  }, []);
+
   const loadSoal = async () => {
     try {
-      let url = `/api/soal?_t=${Date.now()}&`;
-      if (filterMapel) url += `mapel=${encodeURIComponent(filterMapel)}&`;
-      if (filterTipe) url += `tipe=${encodeURIComponent(filterTipe)}`;
-      const res = await authFetch(url);
+      const res = await authFetch(`/api/soal?_t=${Date.now()}`);
       const data = await res.json();
       const list = data.soal || [];
-      setSoalList(list);
-      const fetchedMapels = [...new Set(list.map(s => s.mata_pelajaran).filter(Boolean))];
-      if (!filterMapel && !filterTipe) {
-        setMapelOptions(fetchedMapels.sort((a, b) => a.localeCompare(b)));
-      } else if (fetchedMapels.length > 0) {
-        setMapelOptions(prev => [...new Set([...prev, ...fetchedMapels])].sort((a, b) => a.localeCompare(b)));
-      }
+      setAllSoal(list);
+      setFilterMapel((prev) => {
+        if (!prev) return prev;
+        const stillExists = list.some((s) => s.mata_pelajaran === prev);
+        return stillExists ? prev : '';
+      });
     } catch (err) {
       console.error(err);
     } finally {
       setLoading(false);
     }
+  };
+
+  const mapelCounts = useMemo(() => {
+    const counts = {};
+    for (const s of allSoal) {
+      if (s.mata_pelajaran) {
+        counts[s.mata_pelajaran] = (counts[s.mata_pelajaran] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [allSoal]);
+
+  const mapelOptions = useMemo(
+    () => Object.keys(mapelCounts).sort((a, b) => a.localeCompare(b)),
+    [mapelCounts]
+  );
+
+  const filteredSoal = useMemo(() => {
+    return allSoal.filter((s) => {
+      if (filterMapel && s.mata_pelajaran !== filterMapel) return false;
+      if (filterTipe && s.tipe !== filterTipe) return false;
+      return true;
+    });
+  }, [allSoal, filterMapel, filterTipe]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredSoal.length / ITEMS_PER_PAGE));
+  const validPage = Math.min(currentPage, totalPages);
+  const paginatedSoal = useMemo(() => {
+    const start = (validPage - 1) * ITEMS_PER_PAGE;
+    return filteredSoal.slice(start, start + ITEMS_PER_PAGE);
+  }, [filteredSoal, validPage]);
+
+  const triggerSwitchPopup = (nextMapel, nextTipe = filterTipe) => {
+    const matchedCount = allSoal.filter((s) => {
+      if (nextMapel && s.mata_pelajaran !== nextMapel) return false;
+      if (nextTipe && s.tipe !== nextTipe) return false;
+      return true;
+    }).length;
+
+    if (switchPopupTimerRef.current) {
+      clearTimeout(switchPopupTimerRef.current);
+    }
+
+    const tipeLabel = nextTipe ? TIPE_SOAL.find((t) => t.value === nextTipe)?.label : '';
+    setSwitchPopup({
+      mapel: nextMapel || 'Semua Mata Pelajaran',
+      tipeLabel,
+      count: matchedCount,
+      isAll: !nextMapel,
+    });
+
+    switchPopupTimerRef.current = setTimeout(() => {
+      setSwitchPopup(null);
+    }, 2400);
+  };
+
+  const handleFilterMapelChange = (newMapel) => {
+    setFilterMapel(newMapel);
+    setCurrentPage(1);
+    triggerSwitchPopup(newMapel, filterTipe);
+  };
+
+  const handleFilterTipeChange = (newTipe) => {
+    setFilterTipe(newTipe);
+    setCurrentPage(1);
+    triggerSwitchPopup(filterMapel, newTipe);
   };
 
   const resetForm = () => {
@@ -456,7 +532,7 @@ export default function BankSoal() {
   };
 
   const handleOpenCreate = () => {
-    if (user?.username === 'guru' && soalList.length >= 5) {
+    if (user?.username === 'guru' && allSoal.length >= 5) {
       setUpgradeMsg('Batas Akun Demo Tercapai! Anda hanya dapat menyimpan maksimal 5 butir soal di Bank Soal pada versi demo.');
       setShowUpgradeModal(true);
       return;
@@ -466,7 +542,7 @@ export default function BankSoal() {
   };
 
   const handleOpenImport = () => {
-    if (user?.username === 'guru' && soalList.length >= 5) {
+    if (user?.username === 'guru' && allSoal.length >= 5) {
       setUpgradeMsg('Batas Akun Demo Tercapai! Anda hanya dapat menyimpan maksimal 5 butir soal di Bank Soal pada versi demo.');
       setShowUpgradeModal(true);
       return;
@@ -683,8 +759,8 @@ export default function BankSoal() {
       return;
     }
 
-    if (user?.username === 'guru' && soalList.length + validSoal.length > 5) {
-      setUpgradeMsg(`Batas Akun Demo Tercapai! Bank Soal versi demo dibatasi maksimal 5 butir soal (saat ini tersimpan ${soalList.length} soal, sisa kuota: ${Math.max(0, 5 - soalList.length)} butir).`);
+    if (user?.username === 'guru' && allSoal.length + validSoal.length > 5) {
+      setUpgradeMsg(`Batas Akun Demo Tercapai! Bank Soal versi demo dibatasi maksimal 5 butir soal (saat ini tersimpan ${allSoal.length} soal, sisa kuota: ${Math.max(0, 5 - allSoal.length)} butir).`);
       setShowUpgradeModal(true);
       setShowImportModal(false);
       return;
@@ -891,6 +967,46 @@ export default function BankSoal() {
     }
   };
 
+  const handleDeleteByMapel = async (targetMapel) => {
+    if (!targetMapel) return;
+    const count = mapelCounts[targetMapel] || 0;
+    const ok = await showConfirm({
+      title: `Hapus Semua Soal "${targetMapel}"`,
+      message: `Apakah Anda yakin ingin menghapus sekaligus ${count} butir soal pada mata pelajaran "${targetMapel}"? Soal yang sudah pernah dijawab siswa pada ujian tidak akan dihapus.`,
+      confirmText: `Ya, Hapus ${count} Soal`,
+      type: 'danger',
+    });
+    if (!ok) return;
+
+    setDeletingMapel(true);
+    try {
+      const res = await authFetch(`/api/soal?mapel=${encodeURIComponent(targetMapel)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAlert({ type: 'danger', message: data.error || 'Gagal menghapus soal per mata pelajaran' });
+        return;
+      }
+
+      setAlert({
+        type: data.protected_count > 0 ? 'warning' : 'success',
+        message: data.message || `Berhasil menghapus soal pada mata pelajaran "${targetMapel}"`,
+      });
+      setShowDeleteMapelModal(false);
+      setDeleteTargetMapel('');
+      if (filterMapel === targetMapel && !data.protected_count) {
+        setFilterMapel('');
+      }
+      setCurrentPage(1);
+      await loadSoal();
+    } catch {
+      setAlert({ type: 'danger', message: 'Terjadi kesalahan saat menghapus soal per mata pelajaran' });
+    } finally {
+      setDeletingMapel(false);
+    }
+  };
+
   const getMapelList = () => mapelOptions;
 
   if (authLoading) {
@@ -967,19 +1083,43 @@ export default function BankSoal() {
           <div style={{ display: 'flex', gap: 'var(--space-md)', flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div className="form-group" style={{ margin: 0, flex: '1 1 200px' }}>
               <label className="form-label">Mata Pelajaran</label>
-              <select className="form-select" value={filterMapel} onChange={(e) => setFilterMapel(e.target.value)}>
-                <option value="">Semua</option>
-                {getMapelList().map(m => <option key={m} value={m}>{m}</option>)}
+              <select
+                className="form-select"
+                value={filterMapel}
+                onChange={(e) => handleFilterMapelChange(e.target.value)}
+              >
+                <option value="">Semua ({allSoal.length})</option>
+                {getMapelList().map((m) => (
+                  <option key={m} value={m}>
+                    {m} ({mapelCounts[m] || 0})
+                  </option>
+                ))}
               </select>
             </div>
             <div className="form-group" style={{ margin: 0, flex: '1 1 200px' }}>
               <label className="form-label">Tipe Soal</label>
-              <select className="form-select" value={filterTipe} onChange={(e) => setFilterTipe(e.target.value)}>
+              <select
+                className="form-select"
+                value={filterTipe}
+                onChange={(e) => handleFilterTipeChange(e.target.value)}
+              >
                 <option value="">Semua</option>
-                {TIPE_SOAL.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
+                {TIPE_SOAL.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
               </select>
             </div>
-            <button className="btn btn-secondary" onClick={loadSoal} style={{ height: 42 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                setCurrentPage(1);
+                triggerSwitchPopup(filterMapel, filterTipe);
+              }}
+              style={{ height: 42 }}
+            >
               Filter
             </button>
           </div>
@@ -987,13 +1127,80 @@ export default function BankSoal() {
 
         {/* Soal List */}
         <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">Daftar Soal ({soalList.length})</h2>
+          <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h2 className="card-title" style={{ margin: 0 }}>
+                Daftar Soal ({filteredSoal.length})
+              </h2>
+              {filteredSoal.length > ITEMS_PER_PAGE && (
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                  Menampilkan {(validPage - 1) * ITEMS_PER_PAGE + 1}–{Math.min(validPage * ITEMS_PER_PAGE, filteredSoal.length)} dari {filteredSoal.length} soal
+                </div>
+              )}
+            </div>
+
+            {mapelOptions.length > 0 && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                {filterMapel && (mapelCounts[filterMapel] || 0) > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={deletingMapel}
+                    onClick={() => handleDeleteByMapel(filterMapel)}
+                    style={{
+                      background: '#fef2f2',
+                      color: '#b91c1c',
+                      border: '1px solid #fecaca',
+                      fontWeight: 600,
+                      fontSize: 12,
+                      padding: '6px 12px',
+                      borderRadius: 8,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                    }}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <polyline points="3 6 5 6 21 6" />
+                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                    </svg>
+                    <span>Hapus Semua &quot;{filterMapel}&quot; ({mapelCounts[filterMapel]})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={deletingMapel}
+                  onClick={() => {
+                    setDeleteTargetMapel(filterMapel || mapelOptions[0] || '');
+                    setShowDeleteMapelModal(true);
+                  }}
+                  style={{
+                    background: '#ffffff',
+                    color: '#dc2626',
+                    border: '1px solid #fca5a5',
+                    fontWeight: 600,
+                    fontSize: 12,
+                    padding: '6px 12px',
+                    borderRadius: 8,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <polyline points="3 6 5 6 21 6" />
+                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                  </svg>
+                  <span>Hapus per Mapel</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {loading ? (
             <div className="loading-page" style={{ minHeight: 200 }}><div className="spinner" /></div>
-          ) : soalList.length === 0 ? (
+          ) : filteredSoal.length === 0 ? (
             <div className="empty-state" style={{ padding: '48px 24px', textAlign: 'center' }}>
               <div
                 style={{
@@ -1076,7 +1283,9 @@ export default function BankSoal() {
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-md)' }}>
-              {soalList.map((soal, idx) => (
+              {paginatedSoal.map((soal, idx) => {
+                const displayIdx = (validPage - 1) * ITEMS_PER_PAGE + idx + 1;
+                return (
                 <div key={soal.id} className="card" style={{ padding: 'var(--space-lg)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 'var(--space-md)' }}>
                     <div style={{ flex: 1 }}>
@@ -1129,7 +1338,7 @@ export default function BankSoal() {
                         )}
                       </div>
                       <p style={{ fontSize: 'var(--font-size-md)', color: 'var(--gray-800)', lineHeight: 1.6 }}>
-                        <strong>#{idx + 1}</strong> — {soal.pertanyaan}
+                        <strong>#{displayIdx}</strong> — {soal.pertanyaan}
                       </p>
                       {soal.gambar && (
                         <div style={{ margin: '8px 0 12px' }}>
@@ -1151,6 +1360,8 @@ export default function BankSoal() {
                             <img
                               src={soal.gambar}
                               alt="Gambar Soal"
+                              loading="lazy"
+                              decoding="async"
                               style={{
                                 width: 90,
                                 height: 62,
@@ -1207,7 +1418,50 @@ export default function BankSoal() {
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
+
+              {totalPages > 1 && (
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 10,
+                    paddingTop: 12,
+                    borderTop: '1px solid #e2e8f0',
+                  }}
+                >
+                  <span style={{ fontSize: 12, color: '#64748b', fontWeight: 500 }}>
+                    Halaman <strong>{validPage}</strong> dari <strong>{totalPages}</strong> ({filteredSoal.length} soal)
+                  </span>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={validPage <= 1}
+                      onClick={() => {
+                        setCurrentPage((p) => Math.max(1, p - 1));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                    >
+                      ← Sebelumnya
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={validPage >= totalPages}
+                      onClick={() => {
+                        setCurrentPage((p) => Math.min(totalPages, p + 1));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                    >
+                      Berikutnya →
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2001,6 +2255,156 @@ export default function BankSoal() {
               Pratinjau Gambar Butir Soal (HD) • Klik tanda silang atau luar gambar untuk menutup
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal Hapus Soal Sekaligus per Mata Pelajaran */}
+      {showDeleteMapelModal && (
+        <div
+          className="modal-overlay"
+          onClick={(e) => e.target === e.currentTarget && !deletingMapel && setShowDeleteMapelModal(false)}
+        >
+          <div className="modal" style={{ maxWidth: 460 }}>
+            <div className="modal-header">
+              <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: '#b91c1c' }}>
+                Hapus Soal Sekaligus per Mapel
+              </h3>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={deletingMapel}
+                onClick={() => setShowDeleteMapelModal(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="modal-body" style={{ padding: '18px 20px' }}>
+              <p style={{ fontSize: 13, color: '#475569', margin: '0 0 14px', lineHeight: 1.5 }}>
+                Pilih mata pelajaran yang seluruh butir soalnya ingin dihapus sekaligus. Soal yang sudah memiliki riwayat jawaban siswa pada ujian tetap aman dan tidak dihapus.
+              </p>
+              <div className="form-group" style={{ marginBottom: 14 }}>
+                <label className="form-label" style={{ fontWeight: 600 }}>
+                  Pilih Mata Pelajaran
+                </label>
+                <select
+                  className="form-select"
+                  value={deleteTargetMapel}
+                  onChange={(e) => setDeleteTargetMapel(e.target.value)}
+                  disabled={deletingMapel}
+                >
+                  {mapelOptions.map((m) => (
+                    <option key={m} value={m}>
+                      {m} ({mapelCounts[m] || 0} soal)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {deleteTargetMapel && (
+                <div
+                  style={{
+                    background: '#fef2f2',
+                    border: '1px solid #fecaca',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    fontSize: 12,
+                    color: '#991b1b',
+                  }}
+                >
+                  Akan menghapus hingga <strong>{mapelCounts[deleteTargetMapel] || 0} butir soal</strong> dari mata pelajaran{' '}
+                  <strong>{deleteTargetMapel}</strong>.
+                </div>
+              )}
+            </div>
+            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={deletingMapel}
+                onClick={() => setShowDeleteMapelModal(false)}
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={!deleteTargetMapel || deletingMapel}
+                onClick={() => handleDeleteByMapel(deleteTargetMapel)}
+              >
+                {deletingMapel ? 'Menghapus...' : 'Hapus Semua Soal Mapel Ini'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Pop-up Notifikasi Pindah Filter Mata Pelajaran */}
+      {switchPopup && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: 'fixed',
+            top: 78,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 9998,
+            background: '#0f172a',
+            color: '#ffffff',
+            padding: '10px 16px',
+            borderRadius: 12,
+            boxShadow: '0 12px 28px rgba(15, 23, 42, 0.28)',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            maxWidth: '92vw',
+            animation: 'fadeInUp 0.15s ease',
+          }}
+        >
+          <div
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: '50%',
+              background: '#0a66c2',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#ffffff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </div>
+          <div style={{ lineHeight: 1.35 }}>
+            <div style={{ fontSize: 13, fontWeight: 700 }}>
+              {switchPopup.isAll
+                ? 'Menampilkan Semua Mata Pelajaran'
+                : `Pindah ke Mapel: ${switchPopup.mapel}`}
+            </div>
+            <div style={{ fontSize: 11, color: '#cbd5e1' }}>
+              {switchPopup.tipeLabel ? `Tipe: ${switchPopup.tipeLabel} • ` : ''}
+              Ditemukan <strong>{switchPopup.count}</strong> butir soal
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSwitchPopup(null)}
+            aria-label="Tutup notifikasi"
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#94a3b8',
+              cursor: 'pointer',
+              padding: '2px 4px',
+              marginLeft: 4,
+              fontSize: 14,
+              lineHeight: 1,
+            }}
+          >
+            ✕
+          </button>
         </div>
       )}
     </div>

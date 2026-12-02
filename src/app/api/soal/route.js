@@ -321,12 +321,78 @@ export async function DELETE(request) {
     const user = await requireRole(request, 'guru');
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
+    const mapel = searchParams.get('mapel');
 
-    if (!id) {
-      return apiError('ID soal wajib diisi', 400);
+    if (!id && !mapel) {
+      return apiError('ID soal atau mata pelajaran wajib diisi', 400);
     }
 
     const db = getDB();
+
+    // Bulk delete by mata_pelajaran
+    if (mapel) {
+      const cleanMapel = mapel.trim();
+      const matchingBefore = user.role === 'superadmin'
+        ? await db.getAll('SELECT id FROM soal WHERE mata_pelajaran = ?', [cleanMapel])
+        : await db.getAll('SELECT id FROM soal WHERE guru_id = ? AND mata_pelajaran = ?', [user.id, cleanMapel]);
+
+      const totalBefore = (matchingBefore || []).length;
+      if (totalBefore === 0) {
+        return apiError(`Tidak ada soal ditemukan pada mata pelajaran "${cleanMapel}"`, 404);
+      }
+
+      let deletedCount = 0;
+      if (db.isCloudflare) {
+        const whereClause = user.role === 'superadmin'
+          ? 'mata_pelajaran = ?'
+          : 'mata_pelajaran = ? AND guru_id = ?';
+        const whereParams = user.role === 'superadmin'
+          ? [cleanMapel]
+          : [cleanMapel, user.id];
+
+        // Remove unused exam-question links first so FK constraint does not block deletion,
+        // while preserving questions that already have student exam answers.
+        await db.run(
+          `DELETE FROM ujian_soal WHERE soal_id IN (
+             SELECT id FROM soal WHERE ${whereClause}
+           ) AND soal_id NOT IN (SELECT DISTINCT soal_id FROM jawaban)`,
+          whereParams
+        );
+
+        const result = await db.run(
+          `DELETE FROM soal WHERE ${whereClause} AND id NOT IN (SELECT DISTINCT soal_id FROM jawaban)`,
+          whereParams
+        );
+        deletedCount = result.changes || 0;
+      } else {
+        const result = await db.run(
+          user.role === 'superadmin'
+            ? 'DELETE FROM soal WHERE mata_pelajaran = ?'
+            : 'DELETE FROM soal WHERE mata_pelajaran = ? AND guru_id = ?',
+          user.role === 'superadmin' ? [cleanMapel] : [cleanMapel, user.id]
+        );
+        deletedCount = result.changes || 0;
+      }
+
+      const protectedCount = Math.max(0, totalBefore - deletedCount);
+      if (deletedCount === 0 && protectedCount > 0) {
+        return apiError(
+          `Seluruh ${protectedCount} soal pada mata pelajaran "${cleanMapel}" tidak dapat dihapus karena sudah memiliki riwayat jawaban ujian siswa.`,
+          409
+        );
+      }
+
+      return apiResponse({
+        success: true,
+        deleted_count: deletedCount,
+        protected_count: protectedCount,
+        message:
+          protectedCount > 0
+            ? `Berhasil menghapus ${deletedCount} soal "${cleanMapel}" (${protectedCount} soal dipertahankan karena sudah memiliki riwayat jawaban siswa).`
+            : `Berhasil menghapus seluruh ${deletedCount} soal pada mata pelajaran "${cleanMapel}".`,
+      });
+    }
+
     const result = await db.run(
       'DELETE FROM soal WHERE id = ? AND (guru_id = ? OR ? = \'superadmin\')',
       [id, user.id, user.role]
@@ -341,6 +407,7 @@ export async function DELETE(request) {
     if (error.message === 'UNAUTHORIZED' || error.message === 'FORBIDDEN') {
       return authErrorResponse(error);
     }
+    console.error('Delete soal error:', error);
     return apiError('Gagal menghapus soal', 500);
   }
 }
