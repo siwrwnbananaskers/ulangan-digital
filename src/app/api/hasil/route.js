@@ -6,6 +6,7 @@
 import { getDB } from '@/lib/db';
 import { requireAuth, requireRole, authErrorResponse } from '@/lib/auth';
 import { apiResponse, apiError, generateId } from '@/lib/utils';
+import { finalizeAndScoreSession } from '@/lib/examScoring';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -319,6 +320,39 @@ export async function PATCH(request) {
         );
       }
       return apiResponse({ success: true, message: 'Sesi berhasil dipulihkan' });
+    }
+
+    if (action === 'force_finish') {
+      if (!sesi_id) {
+        return apiError('sesi_id wajib diisi', 400);
+      }
+
+      const targetSesi = await db.getOne(
+        'SELECT id, ujian_id, status FROM sesi_ujian WHERE id = ?',
+        [sesi_id]
+      );
+      if (!targetSesi) {
+        return apiError('Sesi ujian tidak ditemukan', 404);
+      }
+
+      const targetUjian = await db.getOne(
+        'SELECT id, guru_id FROM ujian WHERE id = ?',
+        [targetSesi.ujian_id]
+      );
+      if (user.role !== 'superadmin' && targetUjian?.guru_id && targetUjian.guru_id !== user.id) {
+        return apiError('Anda tidak memiliki akses ke sesi ujian ini', 403);
+      }
+
+      const hasil = await finalizeAndScoreSession(db, {
+        sesiId: targetSesi.id,
+        ujianId: targetSesi.ujian_id,
+      });
+
+      return apiResponse({
+        success: true,
+        message: 'Sesi ujian berhasil diselesaikan dan nilai dihitung dari jawaban tersimpan.',
+        hasil,
+      });
     }
 
     if (action === 'koreksi_soal') {

@@ -149,6 +149,43 @@ export default function GuruHasilPage() {
     }
   };
 
+  const handleForceFinish = async (resItem) => {
+    const ok = await showConfirm({
+      title: `Selesaikan Sesi "${resItem.nama}"`,
+      message: 'Paksa selesaikan sesi ujian siswa ini dan hitung nilai resmi berdasarkan seluruh jawaban terakhir yang sudah tersimpan di server? Gunakan fitur ini jika perangkat atau sinyal siswa terputus hingga ujian berakhir.',
+      confirmText: 'Ya, Selesaikan & Hitung Nilai',
+      type: 'warning',
+    });
+    if (!ok) return;
+    try {
+      const res = await authFetch('/api/hasil', {
+        method: 'PATCH',
+        body: JSON.stringify({ sesi_id: resItem.id, action: 'force_finish' }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        await showAlert({
+          title: 'Sesi Diselesaikan',
+          message: data.message || 'Nilai siswa berhasil dihitung dari jawaban tersimpan.',
+          type: 'success',
+        });
+        loadDetail(selectedUjianId);
+      } else {
+        await showAlert({
+          title: 'Gagal Menyelesaikan Sesi',
+          message: data.error || 'Gagal menyelesaikan sesi ujian siswa.',
+          type: 'danger',
+        });
+      }
+    } catch {
+      await showAlert({
+        title: 'Kesalahan Jaringan',
+        message: 'Terjadi kesalahan koneksi saat menyelesaikan sesi siswa.',
+        type: 'danger',
+      });
+    }
+  };
+
   const handleViewAnswers = async (resItem) => {
     setLoadingJawaban(true);
     try {
@@ -1248,6 +1285,23 @@ export default function GuruHasilPage() {
                                     title="Buka kembali ujian siswa"
                                   >
                                     Pulihkan Sesi
+                                  </button>
+                                )}
+                                {(res.status === 'berlangsung' || res.status === 'ditangguhkan') && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => handleForceFinish(res)}
+                                    title="Selesaikan sesi dan hitung nilai dari jawaban terakhir tersimpan"
+                                    style={{
+                                      background: '#f8fafc',
+                                      color: '#0f172a',
+                                      border: '1px solid #cbd5e1',
+                                      fontWeight: 600,
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    Selesaikan Sesi
                                   </button>
                                 )}
                               </div>

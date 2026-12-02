@@ -5,7 +5,11 @@
 
 import { getDB } from '@/lib/db';
 import { requireRole, authErrorResponse } from '@/lib/auth';
-import { apiResponse, apiError, generateId } from '@/lib/utils';
+import { apiResponse, apiError, parseWaktuWIB } from '@/lib/utils';
+import { upsertJawabanBatch } from '@/lib/examScoring';
+
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 export async function POST(request, { params }) {
   try {
@@ -14,7 +18,7 @@ export async function POST(request, { params }) {
     const body = await request.json();
     const { sesi_id, jawaban } = body;
 
-    if (!sesi_id || !jawaban) {
+    if (!sesi_id || !Array.isArray(jawaban)) {
       return apiError('Data tidak lengkap', 400);
     }
 
@@ -30,48 +34,50 @@ export async function POST(request, { params }) {
       return apiError('Sesi ujian tidak ditemukan', 404);
     }
 
-    if (sesi.status !== 'berlangsung') {
-      return apiError('Sesi ujian sudah berakhir', 403);
+    if (sesi.status === 'ditangguhkan') {
+      return apiResponse(
+        {
+          error: 'Sesi ujian sedang ditangguhkan oleh pengawas',
+          sesi_status: 'ditangguhkan',
+          jumlah_pelanggaran: Number(sesi.jumlah_pelanggaran) || 0,
+        },
+        403
+      );
     }
 
-    // Check if time is still valid
-    const ujian = await db.getOne('SELECT durasi_menit, jadwal_selesai FROM ujian WHERE id = ?', [id]);
-    const waktuMulai = new Date(sesi.waktu_mulai);
-    const batasWaktu = new Date(waktuMulai.getTime() + ujian.durasi_menit * 60 * 1000);
-    const jadwalSelesai = new Date(ujian.jadwal_selesai);
-    const now = new Date();
+    if (sesi.status !== 'berlangsung') {
+      return apiResponse(
+        {
+          error: 'Sesi ujian sudah berakhir',
+          sesi_status: sesi.status || 'selesai',
+        },
+        403
+      );
+    }
 
-    if (now > batasWaktu || now > jadwalSelesai) {
+    // Check if time is still valid (normalize SQLite UTC waktu_mulai & WIB jadwal_selesai)
+    const ujian = await db.getOne('SELECT durasi_menit, jadwal_selesai FROM ujian WHERE id = ?', [id]);
+    let waktuMulaiStr = String(sesi.waktu_mulai || '').trim().replace(' ', 'T');
+    if (waktuMulaiStr && !waktuMulaiStr.endsWith('Z') && !/[+-]\d{2}:?\d{2}$/.test(waktuMulaiStr)) {
+      waktuMulaiStr += 'Z';
+    }
+    const mulaiMs = new Date(waktuMulaiStr).getTime();
+    const batasDurasiMs = (isNaN(mulaiMs) ? Date.now() : mulaiMs) + (Number(ujian?.durasi_menit) || 60) * 60 * 1000;
+    const jadwalSelesaiMs = parseWaktuWIB(ujian?.jadwal_selesai);
+    const batasAkhirMs = isNaN(jadwalSelesaiMs) ? batasDurasiMs : Math.min(batasDurasiMs, jadwalSelesaiMs);
+
+    if (Date.now() > batasAkhirMs + 60 * 1000) {
       return apiError('Waktu ujian sudah habis', 403);
     }
 
-    // Upsert answers
-    for (const j of jawaban) {
-      if (!j.soal_id) continue;
+    const savedCount = await upsertJawabanBatch(db, sesi_id, jawaban);
 
-      const existing = await db.getOne(
-        'SELECT id FROM jawaban WHERE sesi_id = ? AND soal_id = ?',
-        [sesi_id, j.soal_id]
-      );
-
-      if (existing) {
-        await db.run(
-          `UPDATE jawaban SET jawaban_siswa = ?, updated_at = datetime('now') WHERE id = ?`,
-          [j.jawaban_siswa || '', existing.id]
-        );
-      } else {
-        await db.run(
-          'INSERT INTO jawaban (id, sesi_id, soal_id, jawaban_siswa) VALUES (?, ?, ?, ?)',
-          [generateId('jwb'), sesi_id, j.soal_id, j.jawaban_siswa || '']
-        );
-      }
-    }
-
-    // Return server time for timer sync
     return apiResponse({
       success: true,
       server_time: new Date().toISOString(),
-      saved_count: jawaban.length,
+      saved_count: savedCount,
+      sesi_status: sesi.status,
+      jumlah_pelanggaran: Number(sesi.jumlah_pelanggaran) || 0,
     });
   } catch (error) {
     if (error.message === 'UNAUTHORIZED' || error.message === 'FORBIDDEN') {

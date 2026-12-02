@@ -26,12 +26,23 @@ export default function LembarUjianPage() {
 
   // Student answers { [soal_id]: string }
   const [jawabanMap, setJawabanMap] = useState({});
+  const jawabanMapRef = useRef({});
   // Flagged questions for review { [soal_id]: boolean }
   const [flaggedMap, setFlaggedMap] = useState({});
 
-  // Autosave status
+  // Autosave & offline resilience state
   const [autosaveStatus, setAutosaveStatus] = useState('tersimpan'); // 'tersimpan' | 'menyimpan' | 'offline'
+  const [isOnline, setIsOnline] = useState(true);
+  const [pendingAutoSubmit, setPendingAutoSubmit] = useState(false);
   const isDirtyRef = useRef(false);
+  const dirtySoalIdsRef = useRef(new Set());
+  const debounceAutosaveTimerRef = useRef(null);
+  const isAutosavingRef = useRef(false);
+  const pendingSubmitRef = useRef(false);
+
+  useEffect(() => {
+    jawabanMapRef.current = jawabanMap;
+  }, [jawabanMap]);
 
   // Remaining time in seconds
   const [timeLeft, setTimeLeft] = useState(null);
@@ -40,6 +51,7 @@ export default function LembarUjianPage() {
   // Submit Modal
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [showMobileNavDrawer, setShowMobileNavDrawer] = useState(false);
   const [lightboxImage, setLightboxImage] = useState(null);
   const [fullscreenError, setFullscreenError] = useState('');
@@ -137,23 +149,36 @@ export default function LembarUjianPage() {
       setIsSuspended(locked);
       setShowWarning(locked);
 
-      // Populate answers from server or localStorage
-      const initialMap = {};
+      // Populate answers from server and merge any newer offline backup from localStorage
+      const serverMap = {};
       if (data.jawaban && Array.isArray(data.jawaban)) {
         for (const j of data.jawaban) {
-          initialMap[j.soal_id] = j.jawaban_siswa || '';
+          serverMap[j.soal_id] = j.jawaban_siswa || '';
         }
       }
 
-      // Check localStorage for offline backup
+      const initialMap = { ...serverMap };
+
+      // Check localStorage for offline backup and mark unsynced answers as dirty
       try {
         const localBackup = localStorage.getItem(`exam_answers_${data.sesi?.id}`);
         if (localBackup) {
           const parsed = JSON.parse(localBackup);
-          Object.assign(initialMap, parsed);
+          for (const [qId, val] of Object.entries(parsed || {})) {
+            if (val !== undefined && val !== serverMap[qId]) {
+              initialMap[qId] = val;
+              dirtySoalIdsRef.current.add(qId);
+              isDirtyRef.current = true;
+            }
+          }
+        }
+        if (localStorage.getItem(`exam_pending_submit_${data.sesi?.id}`) === '1') {
+          pendingSubmitRef.current = true;
+          setPendingAutoSubmit(true);
         }
       } catch {}
 
+      jawabanMapRef.current = initialMap;
       setJawabanMap(initialMap);
 
       // Compute initial remaining time
@@ -206,18 +231,61 @@ export default function LembarUjianPage() {
     return () => clearInterval(timer);
   }, [timeLeft, isCurrentlyLocked, loading]);
 
-  // Periodic Autosave every 20 seconds
+  // Periodic Autosave every 20 seconds (safety fallback alongside 3.5s debounced dirty autosave)
   useEffect(() => {
     if (!sesi?.id || isCurrentlyLocked) return;
 
     const interval = setInterval(() => {
-      if (isDirtyRef.current) {
+      if (isDirtyRef.current || dirtySoalIdsRef.current.size > 0) {
         performAutosave();
       }
     }, 20000);
 
-    return () => clearInterval(interval);
-  }, [sesi, isCurrentlyLocked, jawabanMap]);
+    return () => {
+      clearInterval(interval);
+      if (debounceAutosaveTimerRef.current) {
+        clearTimeout(debounceAutosaveTimerRef.current);
+      }
+    };
+  }, [sesi?.id, isCurrentlyLocked]);
+
+  // Network online/offline listeners: auto-sync unsaved answers & retry pending submit when signal returns
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    setIsOnline(navigator.onLine);
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (pendingSubmitRef.current) {
+        handleSubmitExam(true);
+      } else if (dirtySoalIdsRef.current.size > 0 || isDirtyRef.current) {
+        performAutosave();
+      }
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+      setAutosaveStatus('offline');
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [sesi?.id, examId]);
+
+  // Retry loop every 10s when an auto-submit is pending due to sudden network drop
+  useEffect(() => {
+    if (!pendingAutoSubmit || !sesi?.id) return;
+    const retryTimer = setInterval(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        handleSubmitExam(true);
+      }
+    }, 10000);
+    return () => clearInterval(retryTimer);
+  }, [pendingAutoSubmit, sesi?.id]);
 
   // Real-time unfreeze listener: when suspended, polls server every 2.5s to auto-unlock without browser reload!
   useEffect(() => {
@@ -267,34 +335,76 @@ export default function LembarUjianPage() {
   }, [isCurrentlyLocked, examId, router, authFetch, setIsSuspended, setShowWarning, setViolations]);
 
   const performAutosave = async () => {
-    if (!sesi?.id) return;
+    const currentSesiId = sesi?.id;
+    if (!currentSesiId || isAutosavingRef.current) return;
+
+    const dirtyIds = Array.from(dirtySoalIdsRef.current);
+    if (dirtyIds.length === 0) {
+      isDirtyRef.current = false;
+      setAutosaveStatus('tersimpan');
+      return;
+    }
+
+    isAutosavingRef.current = true;
     setAutosaveStatus('menyimpan');
 
     try {
-      const payload = Object.entries(jawabanMap).map(([soal_id, jawaban_siswa]) => ({
-        soal_id,
-        jawaban_siswa,
-      }));
+      const latestMap = jawabanMapRef.current || {};
+      const snapshotValues = {};
+      const payload = dirtyIds.map((soal_id) => {
+        const val = latestMap[soal_id] ?? '';
+        snapshotValues[soal_id] = val;
+        return { soal_id, jawaban_siswa: val };
+      });
 
-      // Cache locally
-      localStorage.setItem(`exam_answers_${sesi.id}`, JSON.stringify(jawabanMap));
+      // Cache locally first
+      try {
+        localStorage.setItem(`exam_answers_${currentSesiId}`, JSON.stringify(latestMap));
+      } catch {}
 
       const res = await authFetch(`/api/ujian/${examId}/autosave`, {
         method: 'POST',
+        keepalive: true,
         body: JSON.stringify({
-          sesi_id: sesi.id,
+          sesi_id: currentSesiId,
           jawaban: payload,
         }),
       });
 
+      const data = await res.json().catch(() => ({}));
+
       if (res.ok) {
-        isDirtyRef.current = false;
-        setAutosaveStatus('tersimpan');
+        // Only clear IDs whose value did not change while request was in flight
+        for (const id of dirtyIds) {
+          if (jawabanMapRef.current[id] === snapshotValues[id]) {
+            dirtySoalIdsRef.current.delete(id);
+          }
+        }
+        isDirtyRef.current = dirtySoalIdsRef.current.size > 0;
+        setAutosaveStatus(isDirtyRef.current ? 'menyimpan' : 'tersimpan');
+
+        if (data.sesi_status === 'ditangguhkan') {
+          setIsSuspended(true);
+          setShowWarning(true);
+        } else if (typeof data.jumlah_pelanggaran === 'number' && data.jumlah_pelanggaran === 0 && violations > 0) {
+          setViolations(0);
+        }
+      } else if (res.status === 403) {
+        if (data.sesi_status === 'ditangguhkan') {
+          setIsSuspended(true);
+          setShowWarning(true);
+        } else if (data.sesi_status === 'selesai') {
+          router.push(`/siswa/selesai?ujian_id=${examId}&sesi_id=${currentSesiId}`);
+        } else {
+          setAutosaveStatus('offline');
+        }
       } else {
         setAutosaveStatus('offline');
       }
     } catch {
       setAutosaveStatus('offline');
+    } finally {
+      isAutosavingRef.current = false;
     }
   };
 
@@ -305,13 +415,23 @@ export default function LembarUjianPage() {
 
     setJawabanMap((prev) => {
       const updated = { ...prev, [currentSoal.id]: val };
+      jawabanMapRef.current = updated;
       try {
         localStorage.setItem(`exam_answers_${sesi?.id}`, JSON.stringify(updated));
       } catch {}
       return updated;
     });
 
+    dirtySoalIdsRef.current.add(currentSoal.id);
     isDirtyRef.current = true;
+
+    // Debounced fast autosave (~3.5s after last change) for minimal data loss on sudden device outage
+    if (debounceAutosaveTimerRef.current) {
+      clearTimeout(debounceAutosaveTimerRef.current);
+    }
+    debounceAutosaveTimerRef.current = setTimeout(() => {
+      performAutosave();
+    }, 3500);
   };
 
   const toggleFlag = () => {
@@ -325,24 +445,30 @@ export default function LembarUjianPage() {
 
   // Submit Handler
   const handleSubmitExam = async (isForce = false) => {
-    if (isSubmitting) return;
+    if (isSubmittingRef.current) return;
     if (isCurrentlyLocked && !isForce) return;
     const currentSesiId = sesi?.id;
     if (!currentSesiId) {
       console.warn('Session ID not found yet');
       return;
     }
+
+    if (debounceAutosaveTimerRef.current) {
+      clearTimeout(debounceAutosaveTimerRef.current);
+    }
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
 
     try {
-      // Final autosave first
-      const payload = Object.entries(jawabanMap).map(([soal_id, jawaban_siswa]) => ({
+      const latestMap = jawabanMapRef.current || {};
+      const payload = Object.entries(latestMap).map(([soal_id, jawaban_siswa]) => ({
         soal_id,
         jawaban_siswa,
       }));
 
       const res = await authFetch(`/api/ujian/${examId}/submit`, {
         method: 'POST',
+        keepalive: true,
         body: JSON.stringify({
           sesi_id: currentSesiId,
           jawaban: payload,
@@ -350,28 +476,49 @@ export default function LembarUjianPage() {
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
 
       if (res.ok) {
-        // Clear local backup
+        pendingSubmitRef.current = false;
+        setPendingAutoSubmit(false);
         try {
           localStorage.removeItem(`exam_answers_${currentSesiId}`);
+          localStorage.removeItem(`exam_pending_submit_${currentSesiId}`);
         } catch {}
         router.push(`/siswa/selesai?ujian_id=${examId}&sesi_id=${currentSesiId}`);
       } else {
-        await showAlert({
-          title: 'Gagal Mengumpulkan Ujian',
-          message: data.error || 'Gagal mengumpulkan lembar jawaban ujian.',
-          type: 'danger',
-        });
+        if (isForce && res.status >= 500) {
+          pendingSubmitRef.current = true;
+          setPendingAutoSubmit(true);
+          try {
+            localStorage.setItem(`exam_pending_submit_${currentSesiId}`, '1');
+          } catch {}
+        } else {
+          await showAlert({
+            title: 'Gagal Mengumpulkan Ujian',
+            message: data.error || 'Gagal mengumpulkan lembar jawaban ujian.',
+            type: 'danger',
+          });
+        }
+        isSubmittingRef.current = false;
         setIsSubmitting(false);
       }
     } catch {
-      await showAlert({
-        title: 'Kesalahan Jaringan',
-        message: 'Terjadi kesalahan koneksi saat mengumpulkan ujian. Silakan coba lagi.',
-        type: 'danger',
-      });
+      if (isForce) {
+        // Time expired while offline: queue auto-retry so answers submit automatically once online
+        pendingSubmitRef.current = true;
+        setPendingAutoSubmit(true);
+        try {
+          localStorage.setItem(`exam_pending_submit_${currentSesiId}`, '1');
+        } catch {}
+      } else {
+        await showAlert({
+          title: 'Koneksi Terputus',
+          message: 'Koneksi internet terputus. Seluruh jawaban Anda aman tersimpan di perangkat ini dan akan tersinkronisasi otomatis saat sinyal kembali.',
+          type: 'warning',
+        });
+      }
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -643,6 +790,24 @@ export default function LembarUjianPage() {
             <span>Terjawab: <strong>{totalAnswered}</strong> dari {soalList.length} soal</span>
           </div>
         </div>
+
+        {(!isOnline || pendingAutoSubmit) && (
+          <div
+            style={{
+              background: pendingAutoSubmit ? '#fef2f2' : '#fffbeb',
+              borderTop: `1px solid ${pendingAutoSubmit ? '#fecaca' : '#fde68a'}`,
+              color: pendingAutoSubmit ? '#991b1b' : '#92400e',
+              padding: '6px 16px',
+              fontSize: 12,
+              fontWeight: 600,
+              textAlign: 'center',
+            }}
+          >
+            {pendingAutoSubmit
+              ? 'Waktu ujian selesai saat koneksi terputus — Jawaban aman tersimpan di perangkat dan akan otomatis terkirim begitu internet kembali.'
+              : 'Koneksi internet terputus — Jawaban sementara disimpan aman di perangkat dan akan otomatis disinkronkan saat sinyal kembali.'}
+          </div>
+        )}
       </header>
 
       {/* Main Exam Body */}
