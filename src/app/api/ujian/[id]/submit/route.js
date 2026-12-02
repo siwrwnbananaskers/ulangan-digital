@@ -34,6 +34,10 @@ export async function POST(request, { params }) {
       return apiError('Ujian sudah dikumpulkan', 403);
     }
 
+    if (sesi.status === 'ditangguhkan' && !force) {
+      return apiError('Sesi ujian sedang ditangguhkan oleh pengawas. Silakan minta pemulihan terlebih dahulu sebelum mengumpulkan.', 403);
+    }
+
     // Save final answers
     if (jawaban && Array.isArray(jawaban)) {
       for (const j of jawaban) {

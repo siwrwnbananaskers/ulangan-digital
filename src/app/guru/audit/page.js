@@ -34,8 +34,17 @@ export default function GuruAuditPage() {
 
   useEffect(() => {
     if (selectedUjianId) {
-      loadViolations(selectedUjianId);
+      loadViolations(selectedUjianId, true);
     }
+  }, [selectedUjianId]);
+
+  // Auto-refresh live every 8 seconds so teacher sees suspensions & updates without manual F5
+  useEffect(() => {
+    if (!selectedUjianId) return;
+    const timer = setInterval(() => {
+      loadViolations(selectedUjianId, false);
+    }, 8000);
+    return () => clearInterval(timer);
   }, [selectedUjianId]);
 
   const loadExams = async () => {
@@ -54,16 +63,18 @@ export default function GuruAuditPage() {
     }
   };
 
-  const loadViolations = async (ujianId) => {
-    setLoadingLogs(true);
+  const loadViolations = async (ujianId, showSpinner = true) => {
+    if (showSpinner) setLoadingLogs(true);
     try {
-      const res = await authFetch(`/api/ujian/${ujianId}/violation`);
+      const res = await authFetch(`/api/ujian/${ujianId}/violation?_t=${Date.now()}`, {
+        headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+      });
       const data = await res.json();
       setViolations(data.violations || []);
     } catch (err) {
       console.error('Failed to load violation logs', err);
     } finally {
-      setLoadingLogs(false);
+      if (showSpinner) setLoadingLogs(false);
     }
   };
 
@@ -146,7 +157,19 @@ export default function GuruAuditPage() {
             <p style={{ fontSize: 13, color: '#666666', marginTop: 4, margin: '4px 0 0' }}>Rekam jejak ketertiban siswa saat ujian berlangsung (pindah tab, buka aplikasi lain, atau keluar layar penuh)</p>
           </div>
           {selectedUjianId && (
-            <div className="page-header-actions">
+            <div className="page-header-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => loadViolations(selectedUjianId, true)}
+                style={{ borderRadius: 8, padding: '8px 14px', fontSize: 13, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <polyline points="23 4 23 10 17 10" />
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                </svg>
+                Refresh Live
+              </button>
               <a href={`/guru/hasil?ujian_id=${selectedUjianId}`} className="btn btn-secondary" style={{ borderRadius: 8, padding: '8px 16px', fontSize: 13, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10" />
@@ -206,16 +229,29 @@ export default function GuruAuditPage() {
           </div>
         ) : (
           <div className="card">
-            <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <div>
                 <h2 className="card-title">Riwayat Log Kejadian</h2>
                 <p className="text-sm text-muted">
                   Batas pelanggaran ujian ini: {currentExam?.batas_pelanggaran || 3}x kejadian sebelum ditangguhkan
                 </p>
               </div>
-              <div style={{ display: 'flex', gap: 'var(--space-sm)' }}>
-                <span className="badge badge-danger">
-                  Total Kejadian: {violations.length}
+              <div style={{ display: 'flex', gap: 'var(--space-sm)', flexWrap: 'wrap' }}>
+                {(() => {
+                  const batas = Number(currentExam?.batas_pelanggaran) || 3;
+                  const suspendedStudents = new Set(
+                    violations
+                      .filter((v) => v.sesi_status === 'ditangguhkan' || (Number(v.jumlah_pelanggaran) || 0) >= batas)
+                      .map((v) => v.sesi_id)
+                  ).size;
+                  return suspendedStudents > 0 ? (
+                    <span className="badge badge-danger">
+                      Siswa Ditangguhkan: {suspendedStudents}
+                    </span>
+                  ) : null;
+                })()}
+                <span className="badge badge-gray">
+                  Total Log Riwayat: {violations.length}
                 </span>
               </div>
             </div>
@@ -271,6 +307,10 @@ export default function GuruAuditPage() {
 
                             if (isSuspended) {
                               return (
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <span className="badge badge-danger" style={{ fontSize: 10, padding: '3px 7px', whiteSpace: 'nowrap' }}>
+                                    {vCount}/{batas}
+                                  </span>
                                   <button
                                     className="btn btn-warning btn-sm"
                                     style={{ fontSize: 11, padding: '5px 12px', fontWeight: 600, borderRadius: 6, display: 'inline-flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }}
@@ -283,6 +323,7 @@ export default function GuruAuditPage() {
                                     </svg>
                                     <span>Pulihkan Ujian</span>
                                   </button>
+                                </div>
                               );
                             }
 

@@ -6,28 +6,77 @@ import { useState, useEffect, useRef, useCallback } from 'react';
  * Exam Mode Hook - Handles fullscreen, tab detection, violation tracking
  * Uses Page Visibility API, blur/focus detection, and fullscreen API
  */
-export function useExamMode({ 
-  enabled = false, 
-  batasPelanggaran = 3, 
+export function useExamMode({
+  enabled = false,
+  batasPelanggaran = 3,
   onViolation,
   sesiId,
-  ujianId 
+  ujianId,
 }) {
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [violations, setViolations] = useState(0);
+  const [supportsFullscreen, setSupportsFullscreen] = useState(false);
+  const [violations, setViolationsState] = useState(0);
   const [showWarning, setShowWarning] = useState(false);
   const [warningMessage, setWarningMessage] = useState('');
-  const [isSuspended, setIsSuspended] = useState(false);
+  const [isSuspended, setIsSuspendedState] = useState(false);
+
   const violationRef = useRef(0);
+  const isSuspendedRef = useRef(false);
+  const enabledRef = useRef(enabled);
   const isActiveRef = useRef(true);
+  const readyRef = useRef(false);
+  const lastViolationAtRef = useRef(0);
 
-  // Keep violationRef in sync with state (e.g. after teacher unfreeze reset)
+  enabledRef.current = enabled;
+
+  // Synchronous setters so refs never lag behind React state during rapid events or page loads
+  const setViolations = useCallback((valOrUpdater) => {
+    setViolationsState((prev) => {
+      const next = typeof valOrUpdater === 'function' ? valOrUpdater(prev) : Number(valOrUpdater) || 0;
+      violationRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const setIsSuspended = useCallback((valOrUpdater) => {
+    setIsSuspendedState((prev) => {
+      const next = typeof valOrUpdater === 'function' ? valOrUpdater(prev) : !!valOrUpdater;
+      isSuspendedRef.current = next;
+      return next;
+    });
+  }, []);
+
+  // Detect browser fullscreen capability & initial state synchronously on client
   useEffect(() => {
-    violationRef.current = violations;
-  }, [violations]);
+    if (typeof document === 'undefined') return;
+    const elem = document.documentElement;
+    const supported = !!(
+      elem.requestFullscreen ||
+      elem.webkitRequestFullscreen ||
+      elem.msRequestFullscreen
+    );
+    setSupportsFullscreen(supported);
+    const currentFS = !!(
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      document.msFullscreenElement
+    );
+    setIsFullscreen(currentFS);
+  }, []);
 
-  // Enter fullscreen
+  // Enter fullscreen (returns true if fullscreen is active/entered, false if blocked by browser)
   const enterFullscreen = useCallback(async () => {
+    if (typeof document === 'undefined') return false;
+    const alreadyFS = !!(
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      document.msFullscreenElement
+    );
+    if (alreadyFS) {
+      setIsFullscreen(true);
+      return true;
+    }
+
     try {
       const elem = document.documentElement;
       if (elem.requestFullscreen) {
@@ -36,83 +85,143 @@ export function useExamMode({
         await elem.webkitRequestFullscreen();
       } else if (elem.msRequestFullscreen) {
         await elem.msRequestFullscreen();
+      } else {
+        return false;
       }
-      setIsFullscreen(true);
+      const nowFS = !!(
+        document.fullscreenElement ||
+        document.webkitFullscreenElement ||
+        document.msFullscreenElement
+      );
+      setIsFullscreen(nowFS || true);
+      return true;
     } catch (err) {
       console.warn('Fullscreen request failed:', err);
+      setIsFullscreen(false);
+      return false;
     }
   }, []);
 
   // Exit fullscreen
   const exitFullscreen = useCallback(() => {
     try {
-      if (document.exitFullscreen) {
+      if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen();
-      } else if (document.webkitExitFullscreen) {
+      } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
         document.webkitExitFullscreen();
       }
     } catch {}
     setIsFullscreen(false);
   }, []);
 
-  // Record violation
+  // Record violation with 1.5s burst cooldown and authoritative server sync
   const recordViolation = useCallback(async (type, detail) => {
-    if (!enabled || isSuspended) return;
-
-    violationRef.current += 1;
-    const count = violationRef.current;
-    setViolations(count);
-
-    // Log to server
-    if (onViolation) {
-      onViolation({
-        sesi_id: sesiId,
-        tipe_pelanggaran: type,
-        detail: `${detail} (Pelanggaran ke-${count})`,
-        timestamp: new Date().toISOString(),
-      });
+    if (!enabledRef.current || isSuspendedRef.current) return;
+    if (violationRef.current >= batasPelanggaran) {
+      setIsSuspended(true);
+      setShowWarning(true);
+      setWarningMessage('Ujian Ditangguhkan');
+      return;
     }
 
-    if (count >= batasPelanggaran) {
+    // Deduplicate burst events (e.g. blur + visibilitychange + fullscreenchange firing together)
+    const now = Date.now();
+    if (now - lastViolationAtRef.current < 1500) {
+      return;
+    }
+    lastViolationAtRef.current = now;
+
+    const optimisticCount = violationRef.current + 1;
+    setViolations(optimisticCount);
+
+    if (optimisticCount >= batasPelanggaran) {
       setIsSuspended(true);
       setShowWarning(true);
       setWarningMessage('Ujian Ditangguhkan');
     } else {
       setShowWarning(true);
-      setWarningMessage(`Terdeteksi aktivitas meninggalkan halaman ujian. Silakan kembali ke ujian. (Peringatan ${count}/${batasPelanggaran})`);
+      setWarningMessage(
+        `Terdeteksi aktivitas meninggalkan halaman ujian. Silakan kembali ke ujian. (Peringatan ${optimisticCount}/${batasPelanggaran})`
+      );
     }
-  }, [enabled, batasPelanggaran, isSuspended, onViolation, sesiId]);
+
+    // Report to server & sync with authoritative database count
+    if (onViolation) {
+      try {
+        const serverRes = await onViolation({
+          sesi_id: sesiId,
+          tipe_pelanggaran: type,
+          detail,
+          timestamp: new Date().toISOString(),
+        });
+
+        if (serverRes && typeof serverRes.jumlah_pelanggaran === 'number') {
+          const authCount = serverRes.jumlah_pelanggaran;
+          const authBatas = Number(serverRes.batas) || batasPelanggaran;
+          setViolations(authCount);
+
+          if (serverRes.ditangguhkan || serverRes.sesi_status === 'ditangguhkan' || authCount >= authBatas) {
+            setIsSuspended(true);
+            setShowWarning(true);
+            setWarningMessage('Ujian Ditangguhkan');
+          } else if (authCount === 0 && serverRes.sesi_status === 'berlangsung') {
+            setIsSuspended(false);
+            setShowWarning(false);
+          } else {
+            setIsSuspended(false);
+            setShowWarning(true);
+            setWarningMessage(
+              `Terdeteksi aktivitas meninggalkan halaman ujian. Silakan kembali ke ujian. (Peringatan ${authCount}/${authBatas})`
+            );
+          }
+        }
+      } catch (_) {}
+    }
+  }, [batasPelanggaran, onViolation, sesiId, setIsSuspended, setViolations]);
 
   // Dismiss warning and return to fullscreen - strictly forbidden if suspended or limit reached
-  const dismissWarning = useCallback(() => {
-    if (isSuspended || violationRef.current >= batasPelanggaran || violations >= batasPelanggaran) {
+  const dismissWarning = useCallback(async () => {
+    if (isSuspendedRef.current || violationRef.current >= batasPelanggaran || violations >= batasPelanggaran) {
       return;
     }
     setShowWarning(false);
-    enterFullscreen();
-  }, [isSuspended, batasPelanggaran, violations, enterFullscreen]);
-
-  // Grace period ref to prevent false positives when entering the page
-  const readyRef = useRef(false);
+    await enterFullscreen();
+  }, [batasPelanggaran, violations, enterFullscreen]);
 
   // Keep latest recordViolation in a ref to avoid re-attaching listeners
   const recordViolationRef = useRef(recordViolation);
   recordViolationRef.current = recordViolation;
 
   useEffect(() => {
-    if (!enabled) {
+    const syncFS = () => {
+      const fs = !!(
+        document.fullscreenElement ||
+        document.webkitFullscreenElement ||
+        document.msFullscreenElement
+      );
+      setIsFullscreen(fs);
+      return fs;
+    };
+
+    if (!enabled || isSuspended) {
       readyRef.current = false;
-      return;
+      const handlePassiveFS = () => {
+        syncFS();
+      };
+      document.addEventListener('fullscreenchange', handlePassiveFS);
+      document.addEventListener('webkitfullscreenchange', handlePassiveFS);
+      return () => {
+        document.removeEventListener('fullscreenchange', handlePassiveFS);
+        document.removeEventListener('webkitfullscreenchange', handlePassiveFS);
+      };
     }
 
-    // Allow 2 seconds for browser transition and fullscreen prompt to settle
+    // Allow 1 second for browser transition and fullscreen prompt to settle
     const graceTimer = setTimeout(() => {
       readyRef.current = true;
-    }, 2000);
+    }, 1000);
 
-    // Check initial fullscreen state
-    const currentFS = !!(document.fullscreenElement || document.webkitFullscreenElement);
-    setIsFullscreen(currentFS);
+    const currentFS = syncFS();
 
     // === Page Visibility API ===
     const handleVisibilityChange = () => {
@@ -137,24 +246,24 @@ export function useExamMode({
 
     // === Fullscreen Change Detection ===
     const handleFullscreenChange = () => {
-      const isFS = !!(document.fullscreenElement || document.webkitFullscreenElement);
-      setIsFullscreen(isFS);
-      
+      const isFS = syncFS();
       if (!readyRef.current) return;
-      if (!isFS && enabled && !isSuspended) {
+      if (!isFS && enabledRef.current && !isSuspendedRef.current) {
         recordViolationRef.current('exit_fullscreen', 'Siswa keluar dari mode fullscreen');
       }
     };
 
     // === Prevent keyboard shortcuts ===
     const handleKeyDown = (e) => {
-      if (e.key === 'F11' || 
-          (e.ctrlKey && e.key === 'Tab') ||
-          (e.altKey && e.key === 'Tab') ||
-          (e.ctrlKey && e.key === 'w') ||
-          (e.ctrlKey && e.key === 'n') ||
-          (e.ctrlKey && e.key === 't') ||
-          (e.altKey && e.key === 'F4')) {
+      if (
+        e.key === 'F11' ||
+        (e.ctrlKey && e.key === 'Tab') ||
+        (e.altKey && e.key === 'Tab') ||
+        (e.ctrlKey && e.key === 'w') ||
+        (e.ctrlKey && e.key === 'n') ||
+        (e.ctrlKey && e.key === 't') ||
+        (e.altKey && e.key === 'F4')
+      ) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -170,7 +279,6 @@ export function useExamMode({
       e.preventDefault();
     };
 
-    // Add listeners
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('blur', handleBlur);
     window.addEventListener('focus', handleFocus);
@@ -181,7 +289,6 @@ export function useExamMode({
     document.addEventListener('copy', handleCopy);
     document.addEventListener('cut', handleCopy);
 
-    // Only attempt fullscreen if not already fullscreen
     if (!currentFS) {
       enterFullscreen();
     }
@@ -202,8 +309,10 @@ export function useExamMode({
 
   return {
     isFullscreen,
+    supportsFullscreen,
     violations,
     showWarning,
+    setShowWarning,
     warningMessage,
     isSuspended,
     enterFullscreen,

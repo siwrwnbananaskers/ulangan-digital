@@ -7,6 +7,9 @@ import { getDB } from '@/lib/db';
 import { requireRole, authErrorResponse, sanitizeInput } from '@/lib/auth';
 import { apiResponse, apiError, generateId } from '@/lib/utils';
 
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
 export async function POST(request, { params }) {
   try {
     const user = await requireRole(request, 'siswa');
@@ -22,8 +25,8 @@ export async function POST(request, { params }) {
 
     // Verify session
     const sesi = await db.getOne(
-      'SELECT * FROM sesi_ujian WHERE id = ? AND siswa_id = ?',
-      [sesi_id, user.id]
+      'SELECT * FROM sesi_ujian WHERE id = ? AND siswa_id = ? AND ujian_id = ?',
+      [sesi_id, user.id, id]
     );
 
     if (!sesi) {
@@ -32,16 +35,62 @@ export async function POST(request, { params }) {
 
     // Check if exambro mode is disabled for this exam
     const ujian = await db.getOne('SELECT batas_pelanggaran, mode_exambro FROM ujian WHERE id = ?', [id]);
+    const batas = Number(ujian?.batas_pelanggaran) || 3;
+
     if (ujian && ujian.mode_exambro === 0) {
       return apiResponse({
         success: true,
-        count: 0,
+        jumlah_pelanggaran: 0,
+        batas,
         ditangguhkan: false,
+        sesi_status: sesi.status || 'berlangsung',
         mode_exambro: 0,
       });
     }
 
-    // Log violation with explicit ISO timestamp
+    if (sesi.status === 'selesai') {
+      return apiResponse({
+        success: true,
+        jumlah_pelanggaran: Number(sesi.jumlah_pelanggaran) || 0,
+        batas,
+        ditangguhkan: false,
+        sesi_status: 'selesai',
+      });
+    }
+
+    const existingCount = Number(sesi.jumlah_pelanggaran) || 0;
+    if (sesi.status === 'ditangguhkan' || existingCount >= batas) {
+      if (sesi.status !== 'ditangguhkan') {
+        await db.run("UPDATE sesi_ujian SET status = 'ditangguhkan' WHERE id = ?", [sesi_id]);
+      }
+      return apiResponse({
+        success: true,
+        jumlah_pelanggaran: existingCount || batas,
+        batas,
+        ditangguhkan: true,
+        sesi_status: 'ditangguhkan',
+      });
+    }
+
+    // Increment violation count first so audit_log and sesi_ujian match 100%
+    await db.run(
+      'UPDATE sesi_ujian SET jumlah_pelanggaran = COALESCE(jumlah_pelanggaran, 0) + 1 WHERE id = ?',
+      [sesi_id]
+    );
+
+    // Fetch authoritative updated session count
+    const freshSesi = await db.getOne(
+      'SELECT id, jumlah_pelanggaran, status FROM sesi_ujian WHERE id = ?',
+      [sesi_id]
+    );
+
+    const currentCount = freshSesi ? Number(freshSesi.jumlah_pelanggaran) : existingCount + 1;
+    const limitReached = currentCount >= batas;
+
+    // Strip any client-side "(Pelanggaran ke-X)" suffix and stamp authoritative server count
+    const rawDetail = detail ? String(detail).replace(/\s*\(Pelanggaran ke-\d+\)\s*$/i, '').trim() : 'Pelanggaran mode ujian';
+    const authoritativeDetail = `${rawDetail} (Pelanggaran ke-${currentCount})`;
+
     const nowIso = new Date().toISOString();
     await db.run(
       `INSERT INTO audit_log (id, sesi_id, siswa_id, ujian_id, tipe_pelanggaran, detail, timestamp)
@@ -52,26 +101,10 @@ export async function POST(request, { params }) {
         user.id,
         id,
         sanitizeInput(tipe_pelanggaran),
-        detail ? sanitizeInput(detail) : null,
+        sanitizeInput(authoritativeDetail),
         nowIso,
       ]
     );
-
-    // Increment violation count atomically
-    await db.run(
-      'UPDATE sesi_ujian SET jumlah_pelanggaran = COALESCE(jumlah_pelanggaran, 0) + 1 WHERE id = ?',
-      [sesi_id]
-    );
-
-    // Fetch updated session
-    const freshSesi = await db.getOne(
-      'SELECT id, jumlah_pelanggaran, status FROM sesi_ujian WHERE id = ?',
-      [sesi_id]
-    );
-
-    const currentCount = freshSesi ? Number(freshSesi.jumlah_pelanggaran) : ((sesi.jumlah_pelanggaran || 0) + 1);
-    const batas = Number(ujian?.batas_pelanggaran) || 3;
-    const limitReached = currentCount >= batas;
 
     if (limitReached) {
       // Lock exam immediately
@@ -84,8 +117,9 @@ export async function POST(request, { params }) {
     return apiResponse({
       success: true,
       jumlah_pelanggaran: currentCount,
-      batas: batas,
+      batas,
       ditangguhkan: limitReached,
+      sesi_status: limitReached ? 'ditangguhkan' : 'berlangsung',
     });
   } catch (error) {
     if (error.message === 'UNAUTHORIZED' || error.message === 'FORBIDDEN') {

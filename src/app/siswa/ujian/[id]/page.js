@@ -42,25 +42,36 @@ export default function LembarUjianPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showMobileNavDrawer, setShowMobileNavDrawer] = useState(false);
   const [lightboxImage, setLightboxImage] = useState(null);
+  const [fullscreenError, setFullscreenError] = useState('');
 
-  // Violation handling via hook
+  // Violation handling via hook (uses keepalive & returns authoritative server count)
   const handleViolationCallback = useCallback(async (violationData) => {
     try {
-      await authFetch(`/api/ujian/${examId}/violation`, {
+      const res = await authFetch(`/api/ujian/${examId}/violation`, {
         method: 'POST',
+        keepalive: true,
         body: JSON.stringify(violationData),
       });
+      if (res.ok) {
+        return await res.json();
+      }
     } catch (err) {
       console.warn('Failed to report violation to server', err);
     }
+    return null;
   }, [authFetch, examId]);
 
   const isExambroActive = ujian?.mode_exambro !== undefined ? !!ujian.mode_exambro : true;
+  const batasPelanggaranVal = Number(ujian?.batas_pelanggaran) || 3;
+  const isSessionLockedOnServer = sesi?.status === 'ditangguhkan' || (Number(sesi?.jumlah_pelanggaran) || 0) >= batasPelanggaranVal;
+  const [examFullscreenReady, setExamFullscreenReady] = useState(true);
 
   const {
     isFullscreen,
+    supportsFullscreen,
     violations,
     showWarning,
+    setShowWarning,
     warningMessage,
     isSuspended,
     enterFullscreen,
@@ -68,12 +79,27 @@ export default function LembarUjianPage() {
     setViolations,
     setIsSuspended,
   } = useExamMode({
-    enabled: !!sesi && !loading && isExambroActive,
-    batasPelanggaran: ujian?.batas_pelanggaran || 3,
+    enabled: !!sesi && !loading && isExambroActive && !isSessionLockedOnServer && examFullscreenReady,
+    batasPelanggaran: batasPelanggaranVal,
     onViolation: handleViolationCallback,
     sesiId: sesi?.id,
     ujianId: examId,
   });
+
+  useEffect(() => {
+    setExamFullscreenReady(!supportsFullscreen || isFullscreen);
+  }, [supportsFullscreen, isFullscreen]);
+
+  const isCurrentlyLocked = isSuspended || violations >= batasPelanggaranVal || sesi?.status === 'ditangguhkan';
+  const needsFullscreenGate =
+    !loading &&
+    !!sesi &&
+    sesi.status !== 'selesai' &&
+    isExambroActive &&
+    supportsFullscreen &&
+    !isFullscreen &&
+    !isCurrentlyLocked &&
+    !showWarning;
 
   // Load Exam and Session Data
   useEffect(() => {
@@ -103,13 +129,13 @@ export default function LembarUjianPage() {
         return;
       }
 
-      if (data.sesi?.status === 'ditangguhkan') {
-        setIsSuspended(true);
-      }
+      const serverBatas = Number(data.ujian?.batas_pelanggaran) || 3;
+      const serverViolations = Number(data.sesi?.jumlah_pelanggaran) || 0;
+      const locked = data.sesi?.status === 'ditangguhkan' || serverViolations >= serverBatas;
 
-      if (data.sesi?.jumlah_pelanggaran) {
-        setViolations(data.sesi.jumlah_pelanggaran);
-      }
+      setViolations(serverViolations);
+      setIsSuspended(locked);
+      setShowWarning(locked);
 
       // Populate answers from server or localStorage
       const initialMap = {};
@@ -153,7 +179,7 @@ export default function LembarUjianPage() {
 
   // Timer countdown
   useEffect(() => {
-    if (timeLeft === null || isSuspended || loading) return;
+    if (timeLeft === null || isCurrentlyLocked || loading) return;
 
     if (timeLeft <= 0) {
       if (!isTimeUpRef.current) {
@@ -178,11 +204,11 @@ export default function LembarUjianPage() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [timeLeft, isSuspended, loading]);
+  }, [timeLeft, isCurrentlyLocked, loading]);
 
   // Periodic Autosave every 20 seconds
   useEffect(() => {
-    if (!sesi?.id || isSuspended) return;
+    if (!sesi?.id || isCurrentlyLocked) return;
 
     const interval = setInterval(() => {
       if (isDirtyRef.current) {
@@ -191,23 +217,27 @@ export default function LembarUjianPage() {
     }, 20000);
 
     return () => clearInterval(interval);
-  }, [sesi, isSuspended, jawabanMap]);
+  }, [sesi, isCurrentlyLocked, jawabanMap]);
 
   // Real-time unfreeze listener: when suspended, polls server every 2.5s to auto-unlock without browser reload!
-  const batasPelanggaranVal = Number(ujian?.batas_pelanggaran) || 3;
-  const isCurrentlyLocked = isSuspended || violations >= batasPelanggaranVal || sesi?.status === 'ditangguhkan';
-
   useEffect(() => {
     if (!isCurrentlyLocked || !examId) return;
 
     const unfreezePoll = setInterval(async () => {
       try {
-        const res = await authFetch(`/api/ujian/${examId}?_t=${Date.now()}`);
+        const res = await authFetch(`/api/ujian/${examId}?_t=${Date.now()}`, {
+          headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+        });
         if (res.ok) {
           const data = await res.json();
           const serverSesi = data.sesi;
           const serverBatas = Number(data.ujian?.batas_pelanggaran) || 3;
           const serverViolations = Number(serverSesi?.jumlah_pelanggaran) || 0;
+
+          if (serverSesi?.status === 'selesai') {
+            router.push(`/siswa/selesai?ujian_id=${examId}&sesi_id=${serverSesi.id}`);
+            return;
+          }
 
           // STRICT CHECK: An exam is ONLY restored if teacher explicitly un-froze it,
           // which resets status = 'berlangsung' AND jumlah_pelanggaran = 0.
@@ -221,26 +251,20 @@ export default function LembarUjianPage() {
             setShowWarning(false);
             setViolations(0);
             setSesi(serverSesi);
-            // Re-request fullscreen if exam requires exambro
-            if (data.ujian?.mode_exambro !== 0) {
-              try {
-                if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-                  document.documentElement.requestFullscreen().catch(() => {});
-                }
-              } catch (_) {}
-            }
+            setFullscreenError('');
           } else if (serverSesi?.status === 'ditangguhkan' || serverViolations >= serverBatas) {
             // Re-affirm lock from server authoritative data
+            setSesi(serverSesi);
             setIsSuspended(true);
             setShowWarning(true);
-            setViolations(Math.max(violations, serverViolations));
+            setViolations(serverViolations);
           }
         }
       } catch (_) {}
     }, 2500);
 
     return () => clearInterval(unfreezePoll);
-  }, [isCurrentlyLocked, examId, violations, setIsSuspended, setViolations]);
+  }, [isCurrentlyLocked, examId, router, authFetch, setIsSuspended, setShowWarning, setViolations]);
 
   const performAutosave = async () => {
     if (!sesi?.id) return;
@@ -275,7 +299,7 @@ export default function LembarUjianPage() {
   };
 
   const handleAnswerChange = (val) => {
-    if (isSuspended) return;
+    if (isSuspended || isCurrentlyLocked || needsFullscreenGate) return;
     const currentSoal = soalList[currentIndex];
     if (!currentSoal) return;
 
@@ -302,6 +326,7 @@ export default function LembarUjianPage() {
   // Submit Handler
   const handleSubmitExam = async (isForce = false) => {
     if (isSubmitting) return;
+    if (isCurrentlyLocked && !isForce) return;
     const currentSesiId = sesi?.id;
     if (!currentSesiId) {
       console.warn('Session ID not found yet');
@@ -407,8 +432,8 @@ export default function LembarUjianPage() {
 
   return (
     <div className="exam-container">
-      {/* Violation / Suspended Overlay */}
-      {showWarning && (
+      {/* Violation / Suspended Overlay (always rendered if locked, even after browser refresh) */}
+      {(showWarning || isCurrentlyLocked) && (
         <div className="violation-overlay">
           <div className={`violation-card ${isCurrentlyLocked ? 'suspended-card' : ''}`}>
             <div className="violation-icon">
@@ -458,6 +483,54 @@ export default function LembarUjianPage() {
                 Saya Mengerti, Kembali ke Ujian
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Fullscreen Lock Gate: prevents continuing outside fullscreen after browser refresh or restore */}
+      {needsFullscreenGate && (
+        <div className="violation-overlay">
+          <div className="violation-card">
+            <div className="violation-icon" style={{ background: '#eff6ff' }}>
+              <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#0a66c2" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+              </svg>
+            </div>
+
+            <h2>Mode Layar Penuh Diperlukan</h2>
+            <p>
+              Untuk menjaga ketertiban ujian, lembar soal hanya dapat diakses dalam <strong>Mode Layar Penuh (Fullscreen)</strong>.
+              Silakan aktifkan kembali mode layar penuh untuk melanjutkan ujian.
+            </p>
+
+            {violations > 0 && (
+              <div style={{ marginBottom: 'var(--space-lg)' }}>
+                <span className="violation-count" style={{ fontSize: 20 }}>
+                  Pelanggaran: {violations} / {ujian?.batas_pelanggaran || 3}
+                </span>
+              </div>
+            )}
+
+            {fullscreenError && (
+              <div className="alert alert-warning" style={{ marginBottom: 'var(--space-md)', fontSize: 12, textAlign: 'left' }}>
+                {fullscreenError}
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-primary btn-lg btn-block"
+              style={{ background: '#0a66c2', fontWeight: 700 }}
+              onClick={async () => {
+                setFullscreenError('');
+                const ok = await enterFullscreen();
+                if (!ok) {
+                  setFullscreenError('Browser belum masuk layar penuh. Pastikan tidak memakai mode split-screen/pop-up lalu ketuk tombol ini lagi.');
+                }
+              }}
+            >
+              Aktifkan Fullscreen &amp; Lanjutkan Ujian
+            </button>
           </div>
         </div>
       )}
