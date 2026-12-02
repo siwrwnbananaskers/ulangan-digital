@@ -18,11 +18,71 @@ const TIPE_SOAL = [
 ];
 
 /**
- * Extracts embedded images directly from an Excel (.xlsx) file using JSZip.
- * Maps drawing anchors to sheet row numbers so pictures inserted in Excel
- * are automatically attached to their respective questions.
+ * Compresses an image Data URL using an offscreen canvas so Excel-embedded
+ * screenshots/diagrams stay lightweight (< ~120 KB) for API & Cloudflare D1.
  */
-async function extractEmbeddedImagesFromExcel(arrayBuffer) {
+function compressImageDataUrl(dataUrl, maxDim = 1100, quality = 0.82) {
+  return new Promise((resolve) => {
+    if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+      resolve(dataUrl);
+      return;
+    }
+    if (dataUrl.startsWith('data:image/svg')) {
+      resolve(dataUrl);
+      return;
+    }
+
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let width = img.width;
+        let height = img.height;
+        const needsResize = width > maxDim || height > maxDim;
+        const isAlreadyCompact = !needsResize && dataUrl.length <= 120000;
+
+        if (isAlreadyCompact) {
+          resolve(dataUrl);
+          return;
+        }
+
+        if (needsResize) {
+          if (width > height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        // Fill white background so transparent PNGs do not turn black when encoded as JPEG
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const compressed = canvas.toDataURL('image/jpeg', quality);
+        resolve(compressed.length < dataUrl.length ? compressed : dataUrl);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * Extracts embedded images directly from an Excel (.xlsx) file using JSZip.
+ * Supports:
+ * - Standard Excel drawings (xl/drawings/drawing*.xml)
+ * - WPS / Excel 365 cellimages (xl/cellimages.xml)
+ * - Microsoft Excel 365 Place-in-Cell richData (xl/richData/*)
+ */
+async function extractEmbeddedImagesFromExcel(arrayBuffer, targetSheetName = '') {
   const imagesByRow = {};
   const mediaFiles = {};
   const allMediaList = [];
@@ -30,7 +90,7 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer) {
   try {
     const zip = await JSZip.loadAsync(arrayBuffer);
 
-    // 1. Read all image files in xl/media/
+    // 1. Read & compress all image files in xl/media/ once per media entry
     const mediaFolder = zip.folder('xl/media');
     if (mediaFolder) {
       const mediaEntries = [];
@@ -48,7 +108,8 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer) {
                    : ext === 'gif' ? 'image/gif'
                    : 'image/png';
         const base64 = await entry.file.async('base64');
-        const dataUrl = `data:${mime};base64,${base64}`;
+        const rawDataUrl = `data:${mime};base64,${base64}`;
+        const dataUrl = await compressImageDataUrl(rawDataUrl, 1100, 0.82);
         mediaFiles[entry.path] = dataUrl;
         mediaFiles[`../media/${entry.path}`] = dataUrl;
         mediaFiles[`media/${entry.path}`] = dataUrl;
@@ -60,35 +121,108 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer) {
       return imagesByRow;
     }
 
-    // 2. Parse relationships for drawings & in-cell images
-    const relsMap = {};
+    // 1b. Resolve target worksheet XML & its specific drawing XML (avoid multi-sheet collisions)
+    let targetSheetPath = null;
+    let targetDrawingPath = null;
+    try {
+      const wbXmlFile = zip.file('xl/workbook.xml');
+      const wbRelsFile = zip.file('xl/_rels/workbook.xml.rels');
+      if (wbXmlFile && wbRelsFile) {
+        const wbXml = await wbXmlFile.async('string');
+        const wbRels = await wbRelsFile.async('string');
+
+        const sheetRelsById = {};
+        const wbRelTagRegex = /<Relationship\b([^>]*)>/gi;
+        let m;
+        while ((m = wbRelTagRegex.exec(wbRels)) !== null) {
+          const attrs = m[1];
+          const idMatch = /\bId="([^"]+)"/i.exec(attrs);
+          const targetMatch = /\bTarget="([^"]+)"/i.exec(attrs);
+          if (idMatch && targetMatch) {
+            const target = targetMatch[1].replace(/^\/?xl\//, '');
+            sheetRelsById[idMatch[1]] = `xl/${target}`;
+          }
+        }
+
+        const sheetTagRegex = /<sheet\b([^>]*)>/gi;
+        let firstSheetPath = null;
+        while ((m = sheetTagRegex.exec(wbXml)) !== null) {
+          const attrs = m[1];
+          const nameMatch = /\bname="([^"]+)"/i.exec(attrs);
+          const ridMatch = /\br:id="([^"]+)"/i.exec(attrs);
+          if (!ridMatch) continue;
+          const sPath = sheetRelsById[ridMatch[1]];
+          if (!firstSheetPath && sPath) firstSheetPath = sPath;
+          if (targetSheetName && nameMatch?.[1] === targetSheetName && sPath) {
+            targetSheetPath = sPath;
+            break;
+          }
+        }
+        if (!targetSheetPath) targetSheetPath = firstSheetPath;
+
+        if (targetSheetPath) {
+          const sheetFileName = targetSheetPath.split('/').pop();
+          const sheetRelsPath = `xl/worksheets/_rels/${sheetFileName}.rels`;
+          const sRelsFile = zip.file(sheetRelsPath);
+          if (sRelsFile) {
+            const sRelsXml = await sRelsFile.async('string');
+            const sRelTagRegex = /<Relationship\b([^>]*)>/gi;
+            let srm;
+            while ((srm = sRelTagRegex.exec(sRelsXml)) !== null) {
+              const attrs = srm[1];
+              if (!/\bType="[^"]*\/drawing"/i.test(attrs)) continue;
+              const targetMatch = /\bTarget="([^"]+)"/i.exec(attrs);
+              if (targetMatch) {
+                const cleaned = targetMatch[1].replace(/^(\.\.\/)+/, '').replace(/^\/?xl\//, '');
+                targetDrawingPath = `xl/${cleaned}`;
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // fallback to scanning drawings
+    }
+
+    // 2. Parse relationships per drawing / cellimages file (avoid rId collisions across files)
+    const relsByFile = {};
+    const globalRelsMap = {};
     const relsFiles = Object.keys(zip.files).filter((k) =>
-      (k.includes('drawings/_rels/') || k.includes('cellimages')) && k.endsWith('.rels')
+      (k.includes('drawings/_rels/') || k.includes('cellimages') || k.includes('richValueRel')) && k.endsWith('.rels')
     );
 
     for (const relsFile of relsFiles) {
       try {
         const xmlStr = await zip.file(relsFile).async('string');
-        const regex = /<Relationship[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"/gi;
+        const ownerPath = relsFile.replace('/_rels/', '/').replace(/\.rels$/, '');
+        relsByFile[ownerPath] = {};
+        const regex = /<Relationship\b([^>]*)>/gi;
         let m;
         while ((m = regex.exec(xmlStr)) !== null) {
-          const rId = m[1];
-          const target = m[2].replace(/^.*media\//, '');
-          relsMap[rId] = target;
+          const attrs = m[1];
+          const idMatch = /\bId="([^"]+)"/i.exec(attrs);
+          const targetMatch = /\bTarget="([^"]+)"/i.exec(attrs);
+          if (!idMatch || !targetMatch) continue;
+          const rId = idMatch[1];
+          const target = targetMatch[1].replace(/^.*media\//, '');
+          relsByFile[ownerPath][rId] = target;
+          globalRelsMap[rId] = target;
         }
-      } catch (e) {
+      } catch (_) {
         // ignore
       }
     }
 
     // 3. Parse drawings XML (xl/drawings/drawing*.xml)
-    const drawingFiles = Object.keys(zip.files).filter((k) =>
-      k.startsWith('xl/drawings/drawing') && k.endsWith('.xml')
-    );
+    const drawingFiles = targetDrawingPath && zip.file(targetDrawingPath)
+      ? [targetDrawingPath]
+      : Object.keys(zip.files).filter((k) => k.startsWith('xl/drawings/drawing') && k.endsWith('.xml'));
 
     for (const dFile of drawingFiles) {
       try {
         const xmlStr = await zip.file(dFile).async('string');
+        const fileRels = relsByFile[dFile] || globalRelsMap;
         const anchorRegex = /<xdr:(?:twoCellAnchor|oneCellAnchor)[^>]*>([\s\S]*?)<\/xdr:(?:twoCellAnchor|oneCellAnchor)>/gi;
         let aMatch;
         while ((aMatch = anchorRegex.exec(xmlStr)) !== null) {
@@ -99,7 +233,7 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer) {
           if (rowMatch && embedMatch) {
             const rowIdx = parseInt(rowMatch[1], 10);
             const rId = embedMatch[1];
-            const mediaTarget = relsMap[rId];
+            const mediaTarget = fileRels[rId] || globalRelsMap[rId];
             if (mediaTarget && mediaFiles[mediaTarget]) {
               imagesByRow[rowIdx] = mediaFiles[mediaTarget];
             } else if (allMediaList.length > 0) {
@@ -110,16 +244,17 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer) {
             }
           }
         }
-      } catch (e) {
+      } catch (_) {
         // ignore
       }
     }
 
-    // 4. Parse In-Cell Images (Excel 365: xl/cellimages.xml)
+    // 4. Parse In-Cell Images (WPS / older format: xl/cellimages.xml)
     const cellImagesFile = zip.file('xl/cellimages.xml');
     if (cellImagesFile) {
       try {
         const xmlStr = await cellImagesFile.async('string');
+        const cellRels = relsByFile['xl/cellimages.xml'] || globalRelsMap;
         const cellImgRegex = /<etc:cellImage[^>]*>([\s\S]*?)<\/etc:cellImage>/gi;
         let cMatch;
         let cIdx = 0;
@@ -128,19 +263,85 @@ async function extractEmbeddedImagesFromExcel(arrayBuffer) {
           const embedMatch = /<a:blip[^>]*r:embed="([^"]+)"/i.exec(cBlock);
           if (embedMatch) {
             const rId = embedMatch[1];
-            const mediaTarget = relsMap[rId];
+            const mediaTarget = cellRels[rId] || globalRelsMap[rId];
             const dataUrl = mediaFiles[mediaTarget] || allMediaList[cIdx]?.dataUrl;
-            if (dataUrl) {
+            if (dataUrl && imagesByRow[cIdx + 1] === undefined) {
               imagesByRow[cIdx + 1] = dataUrl;
             }
           }
           cIdx++;
         }
-      } catch (e) {
+      } catch (_) {
         // ignore
       }
     }
 
+    // 5. Parse Microsoft Excel 365 "Place in Cell" images (xl/richData/*)
+    const sheetXmlFile = targetSheetPath ? zip.file(targetSheetPath) : zip.file('xl/worksheets/sheet1.xml');
+    const richValFile = zip.file('xl/richData/rdrichvalue.xml');
+    const richRelFile = zip.file('xl/richData/richValueRel.xml');
+    if (sheetXmlFile && richValFile && richRelFile) {
+      try {
+        const sheetXml = await sheetXmlFile.async('string');
+        const richValXml = await richValFile.async('string');
+        const richRelXml = await richRelFile.async('string');
+        const metaFile = zip.file('xl/metadata.xml');
+        const metaXml = metaFile ? await metaFile.async('string') : '';
+        const richRels = relsByFile['xl/richData/richValueRel.xml'] || globalRelsMap;
+
+        // Map richValueRel index -> media dataUrl
+        const relTargets = [];
+        const relTagRegex = /<rel[^>]*r:id="([^"]+)"/gi;
+        let rm;
+        while ((rm = relTagRegex.exec(richRelXml)) !== null) {
+          const target = richRels[rm[1]] || globalRelsMap[rm[1]];
+          relTargets.push(target ? mediaFiles[target] : null);
+        }
+
+        // Map richValue index -> rel index
+        const rvToDataUrl = [];
+        const rvRegex = /<rv[^>]*>([\s\S]*?)<\/rv>/gi;
+        let rvm;
+        while ((rvm = rvRegex.exec(richValXml)) !== null) {
+          const vMatch = /<v>(\d+)<\/v>/i.exec(rvm[1]);
+          const relIdx = vMatch ? parseInt(vMatch[1], 10) : -1;
+          rvToDataUrl.push(relIdx >= 0 ? relTargets[relIdx] || null : null);
+        }
+
+        // Map valueMetadata bk index (1-based vm) -> richValue index
+        const vmToRv = [];
+        const vmSectionMatch = /<valueMetadata[^>]*>([\s\S]*?)<\/valueMetadata>/i.exec(metaXml);
+        if (vmSectionMatch) {
+          const bkRegex = /<bk[^>]*>[\s\S]*?<rc[^>]*v="(\d+)"/gi;
+          let bkm;
+          while ((bkm = bkRegex.exec(vmSectionMatch[1])) !== null) {
+            vmToRv.push(parseInt(bkm[1], 10));
+          }
+        }
+
+        // Match cells with vm="..." in target worksheet (attribute-order independent)
+        const cellTagRegex = /<c\b([^>]*)>/gi;
+        let cm;
+        while ((cm = cellTagRegex.exec(sheetXml)) !== null) {
+          const attrs = cm[1];
+          const vmMatch = /\bvm="(\d+)"/i.exec(attrs);
+          if (!vmMatch) continue;
+          const refMatch = /\br="[A-Z]+(\d+)"/i.exec(attrs);
+          if (!refMatch) continue;
+          const rowIdx = parseInt(refMatch[1], 10) - 1; // 0-indexed row
+          const vmNum = parseInt(vmMatch[1], 10) - 1;
+          const rvIdx = vmToRv.length > vmNum ? vmToRv[vmNum] : vmNum;
+          const dataUrl = rvToDataUrl[rvIdx];
+          if (dataUrl && imagesByRow[rowIdx] === undefined) {
+            imagesByRow[rowIdx] = dataUrl;
+          }
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+
+    imagesByRow._hasRowMappings = Object.keys(imagesByRow).some((k) => !k.startsWith('_'));
     imagesByRow._allMedia = allMediaList;
   } catch (err) {
     console.warn('Error reading embedded images from Excel ZIP:', err);
@@ -169,6 +370,7 @@ export default function BankSoal() {
   const [excelParsedSoal, setExcelParsedSoal] = useState([]);
   const [excelError, setExcelError] = useState(null);
   const [importProcessing, setImportProcessing] = useState(false);
+  const [importProgress, setImportProgress] = useState(null);
   const [lightboxImage, setLightboxImage] = useState(null);
 
   const [form, setForm] = useState({
@@ -200,38 +402,10 @@ export default function BankSoal() {
     }
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       const dataUrl = event.target.result;
-      const img = new Image();
-      img.onload = () => {
-        const MAX_WIDTH = 1200;
-        const MAX_HEIGHT = 1200;
-        let width = img.width;
-        let height = img.height;
-
-        if (width > MAX_WIDTH || height > MAX_HEIGHT) {
-          if (width > height) {
-            height = Math.round((height * MAX_WIDTH) / width);
-            width = MAX_WIDTH;
-          } else {
-            width = Math.round((width * MAX_HEIGHT) / height);
-            height = MAX_HEIGHT;
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.88);
-          setForm((prev) => ({ ...prev, gambar: compressed }));
-        } else {
-          setForm((prev) => ({ ...prev, gambar: dataUrl }));
-        }
-      };
-      img.onerror = () => {
-        setForm((prev) => ({ ...prev, gambar: dataUrl }));
-      };
-      img.src = dataUrl;
+      const optimized = await compressImageDataUrl(dataUrl, 1200, 0.88);
+      setForm((prev) => ({ ...prev, gambar: optimized }));
     };
     reader.readAsDataURL(file);
   };
@@ -338,12 +512,13 @@ export default function BankSoal() {
         const data = new Uint8Array(arrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
 
-        // Extract embedded pictures directly from the Excel ZIP archive
-        const embeddedImages = await extractEmbeddedImagesFromExcel(arrayBuffer);
-
         const targetSheetName =
           workbook.SheetNames.find((name) => name.toLowerCase().includes('soal')) ||
           workbook.SheetNames[0];
+
+        // Extract & compress embedded pictures directly from the target worksheet in Excel ZIP archive
+        const embeddedImages = await extractEmbeddedImagesFromExcel(arrayBuffer, targetSheetName);
+
         const worksheet = workbook.Sheets[targetSheetName];
         const rows = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
 
@@ -385,35 +560,33 @@ export default function BankSoal() {
           const pertanyaan = String(row['pertanyaan'] || row['soal'] || row['butirsoal'] || row['question'] || '').trim();
 
           // 1. Check if an embedded image is anchored to this row in the Excel file
-          const excelXmlRow = idx + 1; // 0-indexed in XML: row 0 is header, row 1 is question 1
-          let gambar = embeddedImages[excelXmlRow] || embeddedImages[idx] || '';
+          const excelXmlRow = typeof rawRow.__rowNum__ === 'number' ? rawRow.__rowNum__ : (idx + 1);
+          let gambar = embeddedImages[excelXmlRow] || '';
 
           // 2. Check text column if no drawing anchor was found
-          if (!gambar) {
-            const rawGambar = String(
-              row['gambarsoalopsional'] ||
-              row['gambarsoal'] ||
-              row['gambar'] ||
-              row['fotosoal'] ||
-              row['image'] ||
-              row['linkurlgambaropsional'] ||
-              row['linkurlgambar'] ||
-              row['linkgambar'] ||
-              row['urlgambar'] ||
-              row['imageurl'] ||
-              ''
-            ).trim();
+          const rawGambar = String(
+            row['gambarsoalopsional'] ||
+            row['gambarsoal'] ||
+            row['gambar'] ||
+            row['fotosoal'] ||
+            row['image'] ||
+            row['linkurlgambaropsional'] ||
+            row['linkurlgambar'] ||
+            row['linkgambar'] ||
+            row['urlgambar'] ||
+            row['imageurl'] ||
+            ''
+          ).trim();
 
-            if (rawGambar && !rawGambar.startsWith('[') && !rawGambar.toLowerCase().includes('sisipkan')) {
-              gambar = rawGambar;
-            }
+          if (!gambar && rawGambar && !rawGambar.startsWith('[') && !rawGambar.toLowerCase().includes('sisipkan') && !rawGambar.startsWith('#')) {
+            gambar = rawGambar;
           }
 
-          // 3. Fallback: if user embedded images into sheet and there is only 1 image or matched sequentially
-          if (!gambar && embeddedImages._allMedia && embeddedImages._allMedia.length > 0) {
+          // 3. Fallback ONLY when workbook has no row anchors at all (never misalign anchored images!)
+          if (!gambar && !embeddedImages._hasRowMappings && embeddedImages._allMedia && embeddedImages._allMedia.length > 0) {
             if (embeddedImages._allMedia.length === 1 && idx === 0) {
               gambar = embeddedImages._allMedia[0].dataUrl;
-            } else if (embeddedImages._allMedia[idx]) {
+            } else if (rawGambar.startsWith('[') && embeddedImages._allMedia[idx]) {
               gambar = embeddedImages._allMedia[idx].dataUrl;
             }
           }
@@ -502,53 +675,143 @@ export default function BankSoal() {
       return;
     }
 
-    setImportProcessing(true);
-    try {
-      const res = await authFetch('/api/soal', {
-        method: 'POST',
-        body: JSON.stringify({
-          soal: validSoal.map((s) => ({
-            mata_pelajaran: s.mata_pelajaran || importDefaultMapel,
-            tipe: s.tipe,
-            pertanyaan: s.pertanyaan,
-            gambar: s.gambar || null,
-            pilihan_a: s.pilihan_a,
-            pilihan_b: s.pilihan_b,
-            pilihan_c: s.pilihan_c,
-            pilihan_d: s.pilihan_d,
-            pilihan_e: s.pilihan_e,
-            kunci_jawaban: s.kunci_jawaban,
-            bobot: s.bobot,
-          })),
-          default_mapel: importDefaultMapel,
-        }),
-      });
+    if (user?.username === 'guru' && soalList.length + validSoal.length > 5) {
+      setUpgradeMsg(`Batas Akun Demo Tercapai! Bank Soal versi demo dibatasi maksimal 5 butir soal (saat ini tersimpan ${soalList.length} soal, sisa kuota: ${Math.max(0, 5 - soalList.length)} butir).`);
+      setShowUpgradeModal(true);
+      setShowImportModal(false);
+      return;
+    }
 
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.upgrade_required || data.error === 'LIMIT_DEMO_REACHED') {
-          setUpgradeMsg(data.message || 'Batas Akun Demo Tercapai! Anda hanya dapat menyimpan maksimal 5 butir soal di Bank Soal pada versi demo.');
-          setShowUpgradeModal(true);
-          setShowImportModal(false);
+    setImportProcessing(true);
+    setExcelError(null);
+
+    const payloadItems = validSoal.map((s) => ({
+      mata_pelajaran: s.mata_pelajaran || importDefaultMapel,
+      tipe: s.tipe,
+      pertanyaan: s.pertanyaan,
+      gambar: s.gambar || null,
+      pilihan_a: s.pilihan_a,
+      pilihan_b: s.pilihan_b,
+      pilihan_c: s.pilihan_c,
+      pilihan_d: s.pilihan_d,
+      pilihan_e: s.pilihan_e,
+      kunci_jawaban: s.kunci_jawaban,
+      bobot: s.bobot,
+    }));
+
+    // Split into lightweight chunks (max 5 questions or ~450 KB per request) to prevent HTTP 413 & D1 timeouts
+    const MAX_CHUNK_ITEMS = 5;
+    const MAX_CHUNK_BYTES = 450 * 1024;
+    const chunks = [];
+    let currentChunk = [];
+    let currentBytes = 0;
+
+    for (const item of payloadItems) {
+      const itemBytes = JSON.stringify(item).length;
+      if (
+        currentChunk.length > 0 &&
+        (currentChunk.length >= MAX_CHUNK_ITEMS || currentBytes + itemBytes > MAX_CHUNK_BYTES)
+      ) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+        currentBytes = 0;
+      }
+      currentChunk.push(item);
+      currentBytes += itemBytes;
+    }
+    if (currentChunk.length > 0) {
+      chunks.push(currentChunk);
+    }
+
+    let totalCreated = 0;
+    let totalSkipped = 0;
+    const collectedErrors = [];
+
+    try {
+      setImportProgress({ current: 0, total: payloadItems.length });
+
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const chunk = chunks[cIdx];
+        const res = await authFetch('/api/soal', {
+          method: 'POST',
+          body: JSON.stringify({
+            soal: chunk,
+            default_mapel: importDefaultMapel,
+          }),
+        });
+
+        const rawText = await res.text();
+        let data = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          data = {
+            error:
+              res.status === 413
+                ? 'Ukuran file/gambar terlalu besar untuk diproses server.'
+                : res.status === 504
+                ? 'Server kehabisan waktu saat menyimpan ke database.'
+                : `Respons server tidak valid (HTTP ${res.status}).`,
+          };
+        }
+
+        if (!res.ok) {
+          if (data.upgrade_required || data.error === 'LIMIT_DEMO_REACHED') {
+            setUpgradeMsg(data.message || 'Batas Akun Demo Tercapai! Anda hanya dapat menyimpan maksimal 5 butir soal di Bank Soal pada versi demo.');
+            setShowUpgradeModal(true);
+            setShowImportModal(false);
+            if (totalCreated > 0) loadSoal();
+            return;
+          }
+          const errMsg = data.error || `Gagal mengimpor pada batch ${cIdx + 1}`;
+          if (totalCreated > 0) {
+            setAlert({
+              type: 'warning',
+              message: `Sebagian berhasil (${totalCreated} soal tersimpan), namun berhenti di batch ${cIdx + 1}: ${errMsg}`,
+            });
+            loadSoal();
+          } else {
+            setExcelError(errMsg);
+          }
           return;
         }
-        setAlert({ type: 'danger', message: data.error || 'Gagal mengimpor soal' });
-      } else {
-        setAlert({
-          type: 'success',
-          message: data.message || `Berhasil mengimpor ${data.created_count || validSoal.length} butir soal ke Bank Soal.`,
+
+        totalCreated += data.created_count || 0;
+        totalSkipped += data.skipped_count || 0;
+        if (Array.isArray(data.errors)) {
+          collectedErrors.push(...data.errors);
+        }
+
+        setImportProgress({
+          current: Math.min(payloadItems.length, totalCreated + totalSkipped),
+          total: payloadItems.length,
         });
-        setShowImportModal(false);
-        setExcelParsedSoal([]);
-        setExcelFileName('');
-        setExcelError(null);
-        loadSoal();
       }
+
+      setAlert({
+        type: 'success',
+        message: `Berhasil mengimpor ${totalCreated} butir soal ke Bank Soal.${totalSkipped > 0 ? ` (${totalSkipped} soal dilewati karena data tidak lengkap)` : ''}`,
+      });
+      setShowImportModal(false);
+      setExcelParsedSoal([]);
+      setExcelFileName('');
+      setExcelError(null);
+      loadSoal();
     } catch (err) {
       console.error(err);
-      setAlert({ type: 'danger', message: 'Terjadi kesalahan saat mengimpor butir soal' });
+      const errDetail = err?.message ? ` (${err.message})` : '';
+      if (totalCreated > 0) {
+        setAlert({
+          type: 'warning',
+          message: `Berhasil menyimpan ${totalCreated} soal, lalu koneksi terputus${errDetail}. Periksa Bank Soal sebelum mengulang sisanya.`,
+        });
+        loadSoal();
+      } else {
+        setExcelError(`Terjadi kesalahan koneksi saat mengimpor butir soal${errDetail}.`);
+      }
     } finally {
       setImportProcessing(false);
+      setImportProgress(null);
     }
   };
 
@@ -1675,7 +1938,11 @@ export default function BankSoal() {
                   {importProcessing ? (
                     <>
                       <div className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} />
-                      <span>Mengimpor...</span>
+                      <span>
+                        {importProgress
+                          ? `Mengimpor ${importProgress.current}/${importProgress.total}...`
+                          : 'Mengimpor...'}
+                      </span>
                     </>
                   ) : (
                     <>

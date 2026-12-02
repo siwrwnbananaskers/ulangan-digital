@@ -856,29 +856,33 @@ class D1Client {
       }
 
       if (upper.includes('INTO SOAL')) {
-        let gambarVal = null;
-        if (params.length > 12 && params[12] !== undefined) {
-          gambarVal = params[12];
+        const stride = 13;
+        const rowCount = params.length > stride ? Math.floor(params.length / stride) : 1;
+        for (let r = 0; r < rowCount; r++) {
+          const offset = r * stride;
+          const gambarVal = params.length > offset + 12 && params[offset + 12] !== undefined
+            ? params[offset + 12]
+            : null;
+          fallbackStore.soal.unshift({
+            id: params[offset],
+            guru_id: params[offset + 1],
+            mata_pelajaran: params[offset + 2],
+            tipe: params[offset + 3],
+            pertanyaan: params[offset + 4],
+            pilihan_a: params[offset + 5],
+            pilihan_b: params[offset + 6],
+            pilihan_c: params[offset + 7],
+            pilihan_d: params[offset + 8],
+            pilihan_e: params[offset + 9],
+            kunci_jawaban: params[offset + 10],
+            bobot: params[offset + 11] || 1,
+            gambar: gambarVal,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          });
         }
-        fallbackStore.soal.unshift({
-          id: params[0],
-          guru_id: params[1],
-          mata_pelajaran: params[2],
-          tipe: params[3],
-          pertanyaan: params[4],
-          pilihan_a: params[5],
-          pilihan_b: params[6],
-          pilihan_c: params[7],
-          pilihan_d: params[8],
-          pilihan_e: params[9],
-          kunci_jawaban: params[10],
-          bobot: params[11] || 1,
-          gambar: gambarVal,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        });
         savePersistedStore(fallbackStore);
-        return { results: [], meta: { changes: 1 } };
+        return { results: [], meta: { changes: rowCount } };
       }
 
       if (upper.includes('INTO UJIAN_SOAL')) {

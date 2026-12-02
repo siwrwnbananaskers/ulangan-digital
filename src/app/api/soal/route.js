@@ -116,6 +116,7 @@ export async function POST(request) {
       let createdCount = 0;
       let skippedCount = 0;
       const errorDetails = [];
+      const rowsToInsert = [];
 
       for (let i = 0; i < body.soal.length; i++) {
         const item = body.soal[i];
@@ -180,12 +181,25 @@ export async function POST(request) {
 
         const gambar = item.gambar ? String(item.gambar).trim() : null;
         const id = generateId('soal');
+        rowsToInsert.push([
+          id, user.id, mapel, tipe, pertanyaan, pilA, pilB, pilC, pilD, pilE, kunci, bobot, gambar,
+        ]);
+      }
+
+      // Batch multi-row INSERT (5 rows = 65 bind params, safely under SQLite 100-variable limit)
+      const BATCH_SIZE = 5;
+      for (let b = 0; b < rowsToInsert.length; b += BATCH_SIZE) {
+        const batchRows = rowsToInsert.slice(b, b + BATCH_SIZE);
+        const placeholders = batchRows
+          .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .join(', ');
+        const flatParams = batchRows.flat();
         await db.run(
           `INSERT INTO soal (id, guru_id, mata_pelajaran, tipe, pertanyaan, pilihan_a, pilihan_b, pilihan_c, pilihan_d, pilihan_e, kunci_jawaban, bobot, gambar)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [id, user.id, mapel, tipe, pertanyaan, pilA, pilB, pilC, pilD, pilE, kunci, bobot, gambar]
+           VALUES ${placeholders}`,
+          flatParams
         );
-        createdCount++;
+        createdCount += batchRows.length;
       }
 
       return apiResponse({

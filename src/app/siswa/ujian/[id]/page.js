@@ -615,7 +615,7 @@ export default function LembarUjianPage() {
                 <div className="exam-question-image-box">
                   <img
                     src={currentSoal.gambar}
-                    alt={`Gambar Soal No. ${displayNumber}`}
+                    alt={`Gambar Soal No. ${currentIndex + 1}`}
                     className="exam-question-img"
                     onClick={() => setLightboxImage(currentSoal.gambar)}
                     title="Klik untuk memperbesar gambar (HD)"
@@ -1061,7 +1061,7 @@ export default function LembarUjianPage() {
             </button>
             <img src={lightboxImage} alt="Gambar Soal HD" className="soal-lightbox-img" />
             <div style={{ marginTop: 8, fontSize: 12, color: '#64748b', textAlign: 'center' }}>
-              Gambar Soal No. {displayNumber} (Resolusi HD) • Klik silang atau area luar untuk kembali
+              Gambar Soal No. {currentIndex + 1} (Resolusi HD) • Klik silang atau area luar untuk kembali
             </div>
           </div>
         </div>
